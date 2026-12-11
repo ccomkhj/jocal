@@ -34,10 +34,11 @@ jocal status                           runtime, loaded models, sessions, shares,
 jocal doctor | fetch [--9b]            check the setup / download a model
 jocal up | down [--force]              start the runtime by hand and hold it up until `down` / stop it
 
-jocal share | unshare                  serve this machine's model to your tailnet / stop
-jocal key add <person> | list | revoke <person>     who may use it, one key each
-jocal connect <name> <url> <key>       use a model another machine shares; then `jocal pi --remote <name>`
-jocal disconnect <name>                forget it
+jocal share | unshare                  share this machine's model on your tailnet / stop
+jocal key add | rotate <person>        a key for a person (new, or in place of a lost one), printed as their invite
+jocal key list | revoke <person>       who may use it / shut someone out
+jocal connect <name>                   paste an invite to add another machine's share as a remote; then `jocal pi --remote <name>`
+jocal disconnect <name>                forget the remote and its key
 ```
 
 `pi`, `claude` and `summarise` take `--remote <name>` (or `--local`, to override `REMOTE` in the config) before their own arguments. Add `--explain` to `jocal pi` or `jocal claude` to print every env var, flag and generated file the session would use, without starting anything. Arguments after the jocal ones go to the harness unchanged (`jocal pi -p "hi"`).
@@ -57,27 +58,35 @@ Measured on a 16 GB M4 with the 4B and a 32K window: first replies in 4–6 s in
 
 The model can run on a bigger machine (a Mac Studio on your desk, or a rented Linux GPU server) while Pi or Claude Code run on your laptop. jocal connects the two with [Tailscale](https://tailscale.com), so nothing is exposed to the internet, the traffic is encrypted end to end, and the same address works at home, at the office and on a rented server.
 
-**On the server** (install Tailscale and run `tailscale up` once):
+**On the machine that shares** (install Tailscale and run `tailscale up` once):
 
 ```sh
 jocal fetch          # once
-jocal share          # starts the model, publishes it on your tailnet and prints the line to connect with
+jocal share          # starts the model, puts the key gate in front of it on your tailnet and prints your invite
 # jocal: sharing 4b, 9b on oMLX at https://studio.tail1234.ts.net:8443, to tailnet devices with a key
-#   jocal connect studio https://studio.tail1234.ts.net:8443 jk_…
+# jocal: an invite for you (me), shown once. On another of your machines on this tailnet, run: jocal connect studio
+# jocal: and paste it when asked:
+#   jocal-invite-eyJ1cmwiOi…
 ```
 
 **On your laptop** (on the same tailnet):
 
 ```sh
-jocal connect studio https://studio.tail1234.ts.net:8443 jk_…   # checks the key, saves it (mode 600)
-jocal pi --remote studio                                        # or set REMOTE=studio in the config
+jocal connect studio        # paste the invite at the prompt (it doesn't echo); checks the key, saves it (mode 600)
+jocal pi --remote studio    # or set REMOTE=studio in the config
 ```
 
-The banner then says `prompts go to studio only`. A remote session starts and stops nothing on either machine, and takes its models, window and read cap from the server.
+An invite is one string carrying the share's URL and your key. The key is never a command-line argument, so it stays out of shell history and the process list; to connect from a script or a password manager, pipe the invite in (`pbpaste | jocal connect studio`).
 
-**For a team:** each person gets their own key with `jocal key add alice`, which prints their `jocal connect` line (the key is shown once; only its hash is kept). `jocal key revoke alice` shuts her out on her next request, and `jocal key list` and `jocal status` show who has one. To give someone outside your tailnet access, [share the device](https://tailscale.com/kb/1084/sharing) with them in Tailscale. Every request is logged with the person's name in `~/.jocal/share/access.log`. On a llama-server box, raise `SLOTS` so several people can run sessions at once.
+`studio` is now a remote: your name for that share. The banner then says `prompts go to studio only`. A session on a remote starts and stops nothing on either machine, and takes its models, window and read cap from the share.
+
+When a remote can't be reached, connect, a session, `jocal status` and `jocal doctor` all say why in one line, and who acts: you (check Tailscale here, or the URL) or the remote's owner (`jocal share` for a key gate or model that is down, `jocal key rotate <you>` for a refused key). With `REMOTE` set, `jocal status` leads with that remote (or says it isn't connected, naming `jocal connect`), and folds the local model pin warnings its sessions don't need into one line.
+
+**For a team:** each person gets their own key with `jocal key add alice`, which prints her invite to send her (the key is shown once; only its hash is kept). A lost or leaked key is replaced with `jocal key rotate alice`: the old key is refused from her next request, and she connects again with the fresh invite. `jocal key revoke alice` shuts her out on her next request, and `jocal status` shows who has one, and `jocal key list` also when each key was last used and how many requests it made. To give someone outside your tailnet access, [share the device](https://tailscale.com/kb/1084/sharing) with them in Tailscale. Every request is logged with the person's name in `~/.jocal/share/access.log`. On a llama-server box, raise `SLOTS` so several people can run sessions at once.
 
 How it fits together: the runtime still listens on 127.0.0.1 only. `share.py`, a small key gate, listens on 127.0.0.1:`SHARE_PORT`, checks the key and passes only `/v1/…` requests through, and `tailscale serve` publishes the gate at `https://<machine>.<tailnet>.ts.net:SHARE_HTTPS_PORT`. `jocal unshare` takes it off the tailnet and leaves the model running; `jocal down` stops it (and refuses while it's shared, unless `--force`). `jocal connect` refuses plain `http://` outside your tailnet, so prompts never cross a network unencrypted.
+
+A Mac stays awake while it shares (`caffeinate`, held for as long as the key gate runs), so `jocal unshare` or a reboot lets it sleep again. After a reboot or a crash the share is still published on the tailnet with nothing behind it; `jocal status` and `jocal doctor` say so, and `jocal share` brings it back.
 
 ### On a Linux GPU server
 

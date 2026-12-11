@@ -61,5 +61,15 @@ class StarterConfig(JocalTest):
             self.assertIn("MAX_OUT=4096", r.stderr)
 
 
+class Usage(JocalTest):
+    def test_an_unknown_command_prints_the_whole_usage_and_nothing_past_it(self):
+        r = self.jocal("bogus")
+        self.assertEqual(r.returncode, 2)
+        lines = r.stdout.splitlines()
+        self.assertTrue(lines[0].startswith("# jocal: "), lines[0])
+        self.assertIn("jocal status | doctor | fetch", r.stdout)
+        self.assertEqual(lines[-1], "# Plain `pi` and `claude` stay on the cloud model.")
+
+
 if __name__ == "__main__":
     unittest.main()
