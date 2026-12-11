@@ -349,6 +349,15 @@ class Remote(JocalTest):
         self.assertIn("local model pins: 2 warnings, none about remote box (JOCAL_REMOTE= jocal status lists them)",
                       lines)
 
+    def test_status_with_a_default_remote_not_connected_leads_with_it_naming_connect(self):
+        self.write_conf("REMOTE=box")
+        lines = self.jocal("status").stdout.splitlines()
+        self.assertEqual(lines[0], "remote box (default): not connected; you: jocal connect box, with the invite its "
+                                   "owner sent")
+        self.assertEqual([line for line in lines if "model 4b" in line or "model 9b" in line], [])
+        self.assertIn("local model pins: 2 warnings, none about remote box (JOCAL_REMOTE= jocal status lists them)",
+                      lines)
+
     def test_status_without_a_default_remote_leads_with_the_runtime_and_lists_each_pin_warning(self):
         self.connect()
         lines = self.jocal("status").stdout.splitlines()

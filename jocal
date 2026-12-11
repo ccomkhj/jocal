@@ -4,7 +4,7 @@
 #   jocal claude [--<model key>] [--remote <name> | --local] [--explain] [claude args]  Claude Code on the local model
 #   jocal summarise [--<model key>] [--remote <name>] <file> "<question>"   answer from a document of any length
 #   jocal up [--<model key>] | down [--force]       start the runtime and hold it up until `down` / stop it
-#   jocal share [--<model key>] | unshare           serve the model to your tailnet, one key per person / stop
+#   jocal share [--<model key>] | unshare           share the model on your tailnet, one key per person / stop
 #   jocal key add <person> | rotate <person> | list | revoke <person>   who may use this machine's share; add and
 #                                                   rotate print the person's invite
 #   jocal connect <name> | disconnect <name>        use another machine's share; connect asks for the invite
@@ -132,7 +132,7 @@ remote_info() {
   JOCAL_KEY=$2 python3 - "$1" <<'PY'
 import json, os, re, shlex, sys, urllib.error, urllib.request
 url, key = sys.argv[1], os.environ.pop("JOCAL_KEY")   # the environment, not an argument: the key stays out of ps
-OWNER_SHARES = "the remote's owner: run jocal share"
+OWNER_RUNS_SHARE = "the remote's owner: run jocal share"   # who acts when the key gate or runtime is down
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # a tailnet name is never behind a proxy
 
 def fail(what):
@@ -147,14 +147,14 @@ def ask(path):
         if e.code == 401:
             fail("the remote refused your key; the remote's owner: run jocal key rotate <you> and send you the invite")
         if path != "/jocal/info" and e.code == 502:   # the key gate let us in: what is behind it is down
-            fail(f"its key gate answers, but the runtime behind it is down; {OWNER_SHARES}")
+            fail(f"its key gate answers, but the runtime behind it is down; {OWNER_RUNS_SHARE}")
         if e.code in (502, 503, 504):   # tailscale serve answers for the key gate when nothing listens behind it
-            fail(f"answered {e.code}: its key gate is down; {OWNER_SHARES}")
+            fail(f"answered {e.code}: its key gate is down; {OWNER_RUNS_SHARE}")
         fail(f"not a jocal share ({e.code} for {path}); you: check the URL")
     except (urllib.error.URLError, OSError) as e:
         reason = getattr(e, "reason", e)
         if isinstance(reason, ConnectionRefusedError):
-            fail(f"connection refused: its key gate is down; {OWNER_SHARES}")
+            fail(f"connection refused: its key gate is down; {OWNER_RUNS_SHARE}")
         fail(f"can't reach its tailnet name ({reason}); you: check Tailscale here (tailscale status) "
              "and that the remote's machine is on the tailnet")
 
@@ -174,11 +174,13 @@ print(f"CTX={ctx} MAX_OUT={out} REMOTE_RUNTIME={shlex.quote(runtime)}")
 PY
 }
 
+# Reads remote $1's file into the variables named $2 (its URL) and $3 (its key); fails if it isn't there.
+read_remote() { [ -f "$REMOTES_DIR/$1" ] && { IFS= read -r "$2" && IFS= read -r "$3"; } <"$REMOTES_DIR/$1"; }
+
 # Points this run at remote $1: URL, REMOTE_KEY, and the remote's models, window and read budget.
 use_remote() {
-  local file=$REMOTES_DIR/$1 info
-  valid_name "$1" && [ -f "$file" ] || { echo "jocal: no remote named '$1' (known: $(remote_names))" >&2; exit 2; }
-  URL=$(sed -n 1p "$file") REMOTE_KEY=$(sed -n 2p "$file")
+  local info
+  { valid_name "$1" && read_remote "$1" URL REMOTE_KEY; } || { echo "jocal: no remote named '$1' (known: $(remote_names))" >&2; exit 2; }
   info=$(remote_info "$URL" "$REMOTE_KEY") || exit 1
   eval "$info"   # only shell-quoted values from remote_info
   set_read_cap
@@ -255,13 +257,9 @@ print(url.rstrip("/")); print(key)'
 
 disconnect() {
   { [ $# -eq 1 ] && valid_name "$1"; } || { echo "usage: jocal disconnect <name>" >&2; exit 2; }
-  [ -f "$REMOTES_DIR/$1" ] || { echo "jocal: no remote named '$1' (known: $(remote_names))" >&2; exit 2; }
-  # The key is also in the files the sessions on it were given (claude_profile, pi_profile); Pi's sessions stay.
-  # The glob can match another remote's files (box, box-2), so only the files holding this remote's key go.
-  local key f; key=$(sed -n 2p "$REMOTES_DIR/$1")
-  for f in "$STATE/claude-settings-$1-"*.json "$STATE/pi@$1/models.json"; do
-    [ -f "$f" ] && grep -qFf /dev/stdin "$f" <<<"$key" && rm -f "$f"   # the key on stdin, not an argument
-  done
+  local url key
+  read_remote "$1" url key || { echo "jocal: no remote named '$1' (known: $(remote_names))" >&2; exit 2; }
+  forget_remote_key "$1" "$key"   # the key is also in the files its sessions were given
   rm -f "$REMOTES_DIR/$1"
   echo "jocal: forgot $1 and its key"
   [ "$REMOTE" != "$1" ] || echo "jocal: warning: REMOTE=$1 is still set in $CONFIG; sessions will fail until you change it" >&2
@@ -546,13 +544,15 @@ print(name)' <<<"$json"
 
 share_url() { cat "$SHARE_DIR/url" 2>/dev/null; }
 
-# A share is published from `jocal share` to `jocal unshare` (its url file), whatever has died since. Half up: published,
-# with the key gate down, or with the gate up and the runtime behind it down. Prints which part is down, or fails.
-share_half_up() {
-  [ -e "$SHARE_DIR/url" ] || return 1
-  if ! gate_up; then echo "its key gate is down"
-  elif ! runtime_up; then echo "$RUNTIME_NAME behind its key gate is down"
-  else return 1; fi
+# The share's state in SHARE_STATE: none, up or half-up. A share is published from `jocal share` to `jocal unshare`
+# (its url file), whatever has died since; half up is published, with the key gate down, or with the gate up and the
+# runtime behind it down, and SHARE_DOWN then says which part is down.
+share_state() {
+  SHARE_STATE=half-up SHARE_DOWN=''
+  if [ ! -e "$SHARE_DIR/url" ]; then SHARE_STATE=none
+  elif ! gate_up; then SHARE_DOWN="its key gate is down"
+  elif ! runtime_up; then SHARE_DOWN="$RUNTIME_NAME behind its key gate is down"
+  else SHARE_STATE=up; fi
 }
 
 # `jocal share [--<key>]`: the runtime held up, the key gate, `tailscale serve`, and a key for you if there is none.
@@ -601,7 +601,7 @@ PY
     echo "jocal: keys: $(cut -f1 "$SHARE_DIR/keys" | tr '\n' ' ')— add a teammate with: jocal key add <name>"
     echo "jocal: a key is shown only once; for a lost one, a fresh invite: jocal key rotate <name>"
   else
-    key_add "$(id -un)" yours
+    key_add "$(id -un)"
   fi
 }
 
@@ -624,8 +624,7 @@ key() {
     rotate) [ $# -eq 2 ] || { echo "usage: jocal key rotate <person>" >&2; exit 2; }; key_rotate "$2" ;;
     revoke) [ $# -eq 2 ] || { echo "usage: jocal key revoke <person>" >&2; exit 2; }
       has_key "$2" || { echo "jocal: no key for '$2'" >&2; exit 2; }
-      awk -F '\t' -v n="$2" '$1 != n' "$SHARE_DIR/keys" >"$SHARE_DIR/keys.tmp"
-      chmod 600 "$SHARE_DIR/keys.tmp"; mv -f "$SHARE_DIR/keys.tmp" "$SHARE_DIR/keys"
+      replace_key "$2"
       echo "jocal: revoked $2's key; their next request is refused" ;;
     list) if [ -s "$SHARE_DIR/keys" ]; then key_usage; else echo "no keys (jocal key add <person>)"; fi ;;
     *) echo "usage: jocal key add <person> | rotate <person> | list | revoke <person>" >&2; exit 2 ;;
@@ -633,41 +632,53 @@ key() {
 }
 
 # One line per person holding a key: name, created, last use and request count, read from the key gate's access log
-# (time, name, method, path, status). A refused request is logged under `-`, which is no person's name.
+# (time, name, method, path, status). A refused request is logged under `-`, which is no person's name. remote_info's
+# checks (GET /jocal/info and GET /v1/models, at every connect, session start, status and doctor) are no use of the
+# model, so they count for nothing.
 key_usage() {
   local log=$SHARE_DIR/access.log
   [ -e "$log" ] || log=/dev/null
   awk -F '\t' '
-    FILENAME == ARGV[1] { n[$2]++; last[$2] = $1; next }
+    FILENAME == ARGV[1] { if (!($3 == "GET" && ($4 == "/jocal/info" || $4 == "/v1/models"))) { n[$2]++; last[$2] = $1 }; next }
     { printf "%s\tsince %s\t", $1, $3
       if (n[$1]) printf "last used %s\t%d request%s\n", last[$1], n[$1], (n[$1] == 1 ? "" : "s")
       else print "never used" }' "$log" "$SHARE_DIR/keys"
 }
 
+# Person $1's line in the keys file replaced by line $2, or dropped without one, swapped in one rename: the key gate
+# never reads it half written, and a person never has two keys.
+replace_key() {
+  awk -F '\t' -v n="$1" -v line="${2:-}" '$1 == n {if (line != "") print line; next} {print}' "$SHARE_DIR/keys" >"$SHARE_DIR/keys.tmp"
+  chmod 600 "$SHARE_DIR/keys.tmp"; mv -f "$SHARE_DIR/keys.tmp" "$SHARE_DIR/keys"
+}
+
+# A key goes into an invite, so there is none to hand out until `jocal share` has published a URL.
+require_share() {
+  share_url >/dev/null || { echo "jocal: not shared, so there is no URL to invite to; run jocal share first" >&2; exit 2; }
+}
+
 has_key() { awk -F '\t' -v n="$1" '$1 == n {found = 1} END {exit !found}' "$SHARE_DIR/keys" 2>/dev/null; }
 
 # A new key for person $1: only its hash is stored; the key is printed once, inside their invite.
-# With $2 = yours, the key is the share owner's own and is worded as theirs.
 key_add() {
   valid_name "$1" || { echo "jocal: a person's name has only letters, digits, . _ @ and -" >&2; exit 2; }
   ! has_key "$1" || { echo "jocal: $1 has a key already; a lost one is replaced with: jocal key rotate $1" >&2; exit 2; }
-  share_url >/dev/null || { echo "jocal: not shared, so there is no URL to invite to; run jocal share first" >&2; exit 2; }
+  require_share
   local secret
   secret=$(new_key) || exit 1
   printf '%s\n' "$secret" | key_line "$1" >>"$SHARE_DIR/keys"
-  print_invite "$1" "$secret" "${2:-}"
+  print_invite "$1" "$secret"
 }
 
 # A new key for person $1 in place of their old one, swapped in one rename: never two keys, never none.
 key_rotate() {
   has_key "$1" || { echo "jocal: no key for '$1'; a new person gets one with: jocal key add $1" >&2; exit 2; }
-  share_url >/dev/null || { echo "jocal: not shared, so there is no URL to invite to; run jocal share first" >&2; exit 2; }
+  require_share
   local secret line
   secret=$(new_key) || exit 1
   line=$(printf '%s\n' "$secret" | key_line "$1")
-  awk -F '\t' -v n="$1" -v line="$line" '$1 == n {print line; next} {print}' "$SHARE_DIR/keys" >"$SHARE_DIR/keys.tmp"
-  chmod 600 "$SHARE_DIR/keys.tmp"; mv -f "$SHARE_DIR/keys.tmp" "$SHARE_DIR/keys"
-  print_invite "$1" "$secret" "$([ "$1" != "$(id -un)" ] || echo yours)"
+  replace_key "$1" "$line"
+  print_invite "$1" "$secret"
   echo "jocal: $1's old key is refused from their next request"
 }
 
@@ -680,7 +691,7 @@ key_line() {
   printf '%s\t%s\t%s\n' "$1" "$hash" "$(date +%Y-%m-%d)"
 }
 
-# Prints the invite for person $1 holding key $2 (worded as the owner's own with $3 = yours). An invite is
+# Prints the invite for person $1 holding key $2, worded as the owner's own when $1 is this user. An invite is
 # `jocal-invite-` and base64url JSON {url, key}: one word that needs no shell quoting; parse_invite reads it.
 print_invite() {
   local url host invite; url=$(share_url)
@@ -689,7 +700,7 @@ print_invite() {
 import base64, json, sys
 url, key = sys.stdin.read().split("\n")[:2]
 print("jocal-invite-" + base64.urlsafe_b64encode(json.dumps({"url": url, "key": key}).encode()).decode().rstrip("="))')
-  if [ "$3" = yours ]; then
+  if [ "$1" = "$(id -un)" ]; then
     echo "jocal: an invite for you ($1), shown once. On another of your machines on this tailnet, run: jocal connect $host"
   else
     echo "jocal: an invite for $1, shown once. On their machine (on your tailnet: same tailnet, or share this device with them), they run: jocal connect $host"
@@ -746,7 +757,8 @@ project_warning_line() {
 
 # ---------------------------------------------------------------------------------------------------------------
 # Session profiles: one module with an adapter per harness (pi, claude). Interface: `profile <harness> <key>
-# [passthrough args]` fills the plan, the only thing `session` and `explain` read:
+# [passthrough args]` fills the plan, the only thing `session` and `explain` read (and `forget_remote_key <remote>
+# <key>` removes the files a harness was given that hold a remote's key):
 #   PLAN_ENV          env assignments for the harness      PLAN_CMD    its argv; the passthrough args follow
 #   PLAN_FILES        the files generated for it           PLAN_NOTES  lines for --explain
 #   PLAN_STDERR_DROP  a grep pattern for its stderr lines to drop, or empty
@@ -761,6 +773,20 @@ profile() {
   "${harness}_profile" "$key" "$(model_id "$key")" "$@"
   [ -z "$REMOTE" ] || PLAN_NOTES=("remote: $REMOTE at $URL ($REMOTE_RUNTIME, ${CTX} token window), key from $REMOTES_DIR/$REMOTE"
                                   "${PLAN_NOTES[@]}")
+}
+
+HARNESSES=(pi claude)
+
+# Removes each harness's files for remote $1 that hold its key $2; a harness's other files (Pi's sessions) stay.
+# A harness's file list may match another remote's files (box, box-2), so only those holding this key go.
+forget_remote_key() {
+  local harness f
+  for harness in "${HARNESSES[@]}"; do
+    while IFS= read -r f; do
+      [ -f "$f" ] && grep -qFf /dev/stdin "$f" <<<"$2" && rm -f "$f"   # the key on stdin, not an argument
+    done < <("${harness}_remote_files" "$1")
+  done
+  return 0
 }
 
 shell_quote() { if [[ $1 =~ ^[A-Za-z0-9_./:=,@%+-]+$ ]]; then printf '%s' "$1"; else printf '%q' "$1"; fi; }
@@ -882,6 +908,9 @@ PY
   done
 }
 
+# The files a Claude Code session on remote $1 may have been given: its settings files, one per model key.
+claude_remote_files() { local f; for f in "$STATE/claude-settings-$1-"*.json; do echo "$f"; done; }
+
 # The Pi adapter: regenerates Pi's agent dir for a session on key $1, model id $2 (the runtime's).
 # A remote gets its own agent dir (pi@<name>), with its own provider and the person's key, and its own sessions.
 pi_profile() {
@@ -918,6 +947,9 @@ PY
   pi_local_instructions "$dir"
   plan_project_instructions "${PI_PROJECT_NAMES[@]}"
 }
+
+# The files a Pi session on remote $1 may have been given: its agent dir's models.json.
+pi_remote_files() { echo "$STATE/pi@$1/models.json"; }
 
 # read.ts replaces Pi's built-in read (50 KB / 2,000 lines) with one capped at READ_CAP, which refuses a bigger
 # file and names the `jocal summarise` command instead.
@@ -964,11 +996,12 @@ pi_local_instructions() {
 # Reports and the model store: status, doctor, fetch.
 # ---------------------------------------------------------------------------------------------------------------
 
-# `jocal status`: local mode at a glance. Warnings go to stdout too, each on a `warning:` line. With a connected
-# default remote, its line comes first and the local model pin warnings, which its sessions don't use, fold into one.
+# `jocal status`: local mode at a glance. Warnings go to stdout too, each on a `warning:` line. With a
+# default remote, its line comes first (or that it is not connected) and the local model pin warnings, which its
+# sessions don't use, fold into one.
 status() {
   local lead=
-  if [ -n "$REMOTE" ] && [ -f "$REMOTES_DIR/$REMOTE" ]; then lead=$REMOTE; remote_line "$REMOTE"; fi
+  if [ -n "$REMOTE" ]; then lead=$REMOTE; remote_line "$REMOTE"; fi
   if runtime_up; then
     echo "runtime: up ($URL)"
     [ "$RUNTIME" = omlx ] || echo "serving: $(cat "$RUNTIME_HOME/model" 2>/dev/null || echo '?') on $RUNTIME_NAME"
@@ -982,12 +1015,11 @@ print("loaded:", ", ".join(loaded) or "none")' || echo "loaded: unknown (no /v1/
   for pid in $(live_leases); do leases+=("$pid ($(lease_holder "$pid"))"); done
   if [ ${#leases[@]} -eq 0 ]; then echo "leases: none"
   else echo "leases: $(comma_list "${leases[@]}")"; fi
-  local down
-  if down=$(share_half_up); then
-    echo "warning: the share at $(share_url) is published, but $down; jocal share brings it back"
-  elif [ -e "$SHARE_DIR/url" ]; then
-    echo "sharing: $(share_url) (keys: $(cut -f1 "$SHARE_DIR/keys" | tr '\n' ' ' | sed 's/ $//'); log: $SHARE_DIR/access.log)"
-  fi
+  share_state
+  case $SHARE_STATE in
+    half-up) echo "warning: the share at $(share_url) is published, but $SHARE_DOWN; jocal share brings it back" ;;
+    up) echo "sharing: $(share_url) (keys: $(cut -f1 "$SHARE_DIR/keys" | tr '\n' ' ' | sed 's/ $//'); log: $SHARE_DIR/access.log)" ;;
+  esac
   remotes_status "$lead"
   model_budget
   binary_pins
@@ -1006,13 +1038,16 @@ remotes_status() {
   for f in "$REMOTES_DIR"/*; do [ ! -f "$f" ] || [ "${f##*/}" = "$1" ] || remote_line "${f##*/}"; done
 }
 
-# Remote $1's status line: what it serves, or the reach failure in remote_info's words. REMOTE's is the default.
-remote_line() {
-  local f=$REMOTES_DIR/$1 info
-  printf 'remote %s%s: ' "$1" "$([ "$1" != "$REMOTE" ] || echo ' (default)')"
-  if info=$(remote_info "$(sed -n 1p "$f")" "$(sed -n 2p "$f")" 2>&1); then
-    (eval "$info"; echo "$(sed -n 1p "$f"): up, serves ${KEYS[*]} on $REMOTE_RUNTIME")
-  else echo "${info#jocal: }"; fi
+# Remote $1's status line: what it serves, or why not. REMOTE's is the default.
+remote_line() { echo "remote $1$([ "$1" != "$REMOTE" ] || echo ' (default)'): $(remote_check "$1")"; }
+
+# What remote $1 serves (`<url>: up, serves ...`), or, failing, why not: not connected, or the reach failure in
+# remote_info's words. Status and doctor both say it so.
+remote_check() {
+  local url key info
+  read_remote "$1" url key || { echo "not connected; you: jocal connect $1, with the invite its owner sent"; return 1; }
+  info=$(remote_info "$url" "$key" 2>&1) || { echo "${info#jocal: }"; return 1; }
+  (eval "$info"; echo "$url: up, serves ${KEYS[*]} on $REMOTE_RUNTIME")
 }
 
 comma_list() { printf '%s, ' "$@" | sed 's/, $//'; }
@@ -1113,11 +1148,8 @@ doctor() {
   # With a default remote, sessions need no runtime or model here: those checks become optional.
   if [ -n "$REMOTE" ]; then
     need=optional
-    if [ -f "$REMOTES_DIR/$REMOTE" ]; then
-      if info=$(remote_info "$(sed -n 1p "$REMOTES_DIR/$REMOTE")" "$(sed -n 2p "$REMOTES_DIR/$REMOTE")" 2>&1); then
-        echo "ok: sessions use remote $REMOTE ($(sed -n 1p "$REMOTES_DIR/$REMOTE")); no runtime needed here"
-      else echo "missing: remote $REMOTE: ${info#jocal: }"; failed=1; fi
-    else echo "missing: remote $REMOTE (REMOTE in $CONFIG): jocal connect $REMOTE, with the invite its owner sent"; failed=1; fi
+    if info=$(remote_check "$REMOTE"); then echo "ok: sessions use remote $REMOTE: $info; no runtime needed here"
+    else echo "missing: remote $REMOTE: $info"; failed=1; fi
   fi
   if [ "$RUNTIME" = omlx ]; then
     if [ "$PLATFORM" = "Darwin arm64" ]; then echo "ok: macOS on Apple Silicon"
@@ -1139,9 +1171,11 @@ doctor() {
   check optional "hf CLI" "uv tool install huggingface_hub (for jocal fetch)" "$(command -v "$HF_BIN" >/dev/null && echo found)"
   check optional pdftotext "brew install poppler (for PDFs in jocal summarise)" "$(command -v pdftotext >/dev/null && echo found)"
   check optional Tailscale "https://tailscale.com/download (for jocal share and remotes)" "$(command -v "$TAILSCALE_BIN" >/dev/null && echo found)"
-  local down
-  if down=$(share_half_up); then echo "missing: share at $(share_url): $down; jocal share brings it back"; failed=1
-  elif [ -e "$SHARE_DIR/url" ]; then echo "ok: share at $(share_url)"; fi
+  share_state
+  case $SHARE_STATE in
+    half-up) echo "missing: share at $(share_url): $SHARE_DOWN; jocal share brings it back"; failed=1 ;;
+    up) echo "ok: share at $(share_url)" ;;
+  esac
   return "$failed"
 }
 
@@ -1163,5 +1197,5 @@ case $CMD in
   status) out=$(status); printf '%s\n' "$out" ;;
   doctor) doctor ;;
   fetch) fetch "$@" ;;
-  *) sed -n 2,11p "$0"; exit 2 ;;
+  *) awk 'NR > 1 && !/^#/ {exit} NR > 1' "$0"; exit 2 ;;   # the header comment, however long it grows
 esac

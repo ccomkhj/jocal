@@ -6,7 +6,7 @@ import socket
 import urllib.error
 import urllib.request
 
-from harness import JocalTest, free_port, read_invite
+from harness import JocalTest, free_port, make_invite, read_invite
 
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -144,6 +144,13 @@ class Share(JocalTest):
         out = self.jocal("key", "rotate", self.whoami()).stdout
         self.assertIn("an invite for you", out)
 
+    def test_adding_a_key_for_yourself_words_it_as_yours(self):
+        self.share()
+        self.jocal("key", "revoke", self.whoami())
+        out = self.jocal("key", "add", self.whoami()).stdout
+        self.assertIn("an invite for you", out)
+        self.assertNotIn("their", out)
+
     def test_rotate_for_a_person_with_no_key_is_an_error_and_adds_no_one(self):
         self.share()
         r = self.jocal("key", "rotate", "alcie")
@@ -182,7 +189,7 @@ class Share(JocalTest):
     def test_key_list_shows_when_each_key_was_created_last_used_and_how_many_requests_it_made(self):
         self.share()
         alices = self.key_from(self.jocal("key", "add", "alice").stdout)
-        self.request("/v1/models", alices)
+        self.request("/v1/chat/completions", alices, {"model": "m", "messages": []})
         self.request("/v1/messages", alices, {"model": "m", "messages": []})
         listed = self.key_list()
         created, last, count = listed["alice"]
@@ -194,13 +201,25 @@ class Share(JocalTest):
     def test_refused_requests_are_counted_for_nobody(self):
         self.share()
         alices = self.key_from(self.jocal("key", "add", "alice").stdout)
-        self.request("/v1/models", alices)
-        self.request("/v1/models")
-        self.request("/v1/models", "jk_wrong")
+        self.request("/v1/messages", alices, {"model": "m", "messages": []})
+        self.request("/v1/messages", body={"model": "m", "messages": []})
+        self.request("/v1/messages", "jk_wrong", {"model": "m", "messages": []})
         listed = self.key_list()
         self.assertEqual(listed["alice"][2], "1 request")
         self.assertEqual(listed[self.whoami()][1:], ["never used"])
         self.assertEqual(sorted(listed), sorted(["alice", self.whoami()]))
+
+    def test_jocals_own_checks_of_a_remote_are_no_use_of_its_key(self):
+        self.share()
+        alices = self.key_from(self.jocal("key", "add", "alice").stdout)
+        # alice connects and runs status and doctor: jocal asks the share for its info and probes the runtime
+        self.assertEqual(self.jocal("connect", "box", input=make_invite(f"http://127.0.0.1:{self.gate}", alices) + "\n")
+                         .returncode, 0)
+        self.jocal("status")
+        self.jocal("doctor", JOCAL_REMOTE="box")
+        self.assertEqual(self.key_list()["alice"][1:], ["never used"])
+        self.request("/v1/messages", alices, {"model": "m", "messages": []})
+        self.assertEqual(self.key_list()["alice"][2], "1 request")
 
     def test_a_missing_or_empty_access_log_shows_every_key_as_never_used(self):
         self.share()
