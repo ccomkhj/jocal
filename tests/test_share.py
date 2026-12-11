@@ -65,7 +65,9 @@ class Share(JocalTest):
         self.assertEqual(self.request("/v1/models")[0], 401)
         status, body = self.request("/v1/models", key="jk_wrong")
         self.assertEqual(status, 401)
-        self.assertIn("unknown or revoked key", json.loads(body)["error"]["message"])
+        message = json.loads(body)["error"]["message"]
+        self.assertIn("unknown or revoked key", message)
+        self.assertIn("the share's owner", message)   # glossary words: share, not server
 
     def test_a_good_key_reaches_the_runtime_which_never_sees_it(self):
         key = self.key_from(self.share().stdout)

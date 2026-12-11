@@ -34,10 +34,10 @@ jocal status                           runtime, loaded models, sessions, shares,
 jocal doctor | fetch [--9b]            check the setup / download a model
 jocal up | down [--force]              start the runtime by hand and hold it up until `down` / stop it
 
-jocal share | unshare                  serve this machine's model to your tailnet / stop
+jocal share | unshare                  share this machine's model on your tailnet / stop
 jocal key add <person> | list | revoke <person>     who may use it, one key each
-jocal connect <name> <url> <key>       use a model another machine shares; then `jocal pi --remote <name>`
-jocal disconnect <name>                forget it
+jocal connect <name> <url> <key>       add another machine's share as a remote; then `jocal pi --remote <name>`
+jocal disconnect <name>                forget the remote and its key
 ```
 
 `pi`, `claude` and `summarise` take `--remote <name>` (or `--local`, to override `REMOTE` in the config) before their own arguments. Add `--explain` to `jocal pi` or `jocal claude` to print every env var, flag and generated file the session would use, without starting anything. Arguments after the jocal ones go to the harness unchanged (`jocal pi -p "hi"`).
@@ -57,11 +57,11 @@ Measured on a 16 GB M4 with the 4B and a 32K window: first replies in 4–6 s in
 
 The model can run on a bigger machine (a Mac Studio on your desk, or a rented Linux GPU server) while Pi or Claude Code run on your laptop. jocal connects the two with [Tailscale](https://tailscale.com), so nothing is exposed to the internet, the traffic is encrypted end to end, and the same address works at home, at the office and on a rented server.
 
-**On the server** (install Tailscale and run `tailscale up` once):
+**On the machine that shares** (install Tailscale and run `tailscale up` once):
 
 ```sh
 jocal fetch          # once
-jocal share          # starts the model, publishes it on your tailnet and prints the line to connect with
+jocal share          # starts the model, puts the key gate in front of it on your tailnet and prints the line to connect with
 # jocal: sharing 4b, 9b on oMLX at https://studio.tail1234.ts.net:8443, to tailnet devices with a key
 #   jocal connect studio https://studio.tail1234.ts.net:8443 jk_…
 ```
@@ -73,7 +73,7 @@ jocal connect studio https://studio.tail1234.ts.net:8443 jk_…   # checks the k
 jocal pi --remote studio                                        # or set REMOTE=studio in the config
 ```
 
-The banner then says `prompts go to studio only`. A remote session starts and stops nothing on either machine, and takes its models, window and read cap from the server.
+`studio` is now a remote: your name for that share. The banner then says `prompts go to studio only`. A session on a remote starts and stops nothing on either machine, and takes its models, window and read cap from the share.
 
 **For a team:** each person gets their own key with `jocal key add alice`, which prints their `jocal connect` line (the key is shown once; only its hash is kept). `jocal key revoke alice` shuts her out on her next request, and `jocal key list` and `jocal status` show who has one. To give someone outside your tailnet access, [share the device](https://tailscale.com/kb/1084/sharing) with them in Tailscale. Every request is logged with the person's name in `~/.jocal/share/access.log`. On a llama-server box, raise `SLOTS` so several people can run sessions at once.
 

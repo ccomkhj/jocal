@@ -75,7 +75,7 @@ class Gate(BaseHTTPRequestHandler):
             if not name:
                 name = "-"
                 status = self.send_error_json(401, "authentication_error",
-                                              "jocal: unknown or revoked key; ask the server's owner for one (jocal key add)")
+                                              "jocal: unknown or revoked key; ask the share's owner for one (jocal key add)")
                 return
             if self.path == "/jocal/info":
                 status = self.send_body(200, open(self.info, "rb").read(), "application/json")
@@ -116,7 +116,7 @@ class Gate(BaseHTTPRequestHandler):
             resp = conn.getresponse()
         except OSError as e:
             conn.close()
-            return self.send_error_json(502, "api_error", f"jocal: the runtime on the server is not answering ({e})")
+            return self.send_error_json(502, "api_error", f"jocal: the runtime behind this share is not answering ({e})")
         try:
             self.send_response(resp.status, resp.reason)
             for k, v in resp.getheaders():
