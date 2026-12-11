@@ -134,6 +134,53 @@ class Share(JocalTest):
         self.assertNotEqual(self.jocal("key", "revoke", "axb").returncode, 0)
         self.assertIn("a.b", self.jocal("key", "list").stdout)
 
+    def key_list(self):
+        r = self.jocal("key", "list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {line.split("\t")[0]: line.split("\t")[1:] for line in r.stdout.splitlines()}
+
+    def test_key_list_shows_when_each_key_was_created_last_used_and_how_many_requests_it_made(self):
+        self.share()
+        alices = self.key_from(self.jocal("key", "add", "alice").stdout)
+        self.request("/v1/models", alices)
+        self.request("/v1/messages", alices, {"model": "m", "messages": []})
+        listed = self.key_list()
+        created, last, count = listed["alice"]
+        self.assertRegex(created, r"^since \d{4}-\d{2}-\d{2}$")
+        self.assertRegex(last, r"^last used \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
+        self.assertEqual(count, "2 requests")
+        self.assertEqual(listed[self.whoami()][1:], ["never used"])
+
+    def test_refused_requests_are_counted_for_nobody(self):
+        self.share()
+        alices = self.key_from(self.jocal("key", "add", "alice").stdout)
+        self.request("/v1/models", alices)
+        self.request("/v1/models")
+        self.request("/v1/models", "jk_wrong")
+        listed = self.key_list()
+        self.assertEqual(listed["alice"][2], "1 request")
+        self.assertEqual(listed[self.whoami()][1:], ["never used"])
+        self.assertEqual(sorted(listed), sorted(["alice", self.whoami()]))
+
+    def test_a_missing_or_empty_access_log_shows_every_key_as_never_used(self):
+        self.share()
+        self.jocal("key", "add", "alice")
+        log = self.state / "share" / "access.log"
+        self.assertFalse(log.exists())
+        for _ in ("missing", "empty"):
+            listed = self.key_list()
+            self.assertEqual({name: rest[1:] for name, rest in listed.items()},
+                             {"alice": ["never used"], self.whoami(): ["never used"]})
+            log.write_text("")
+
+    def test_a_revoked_person_no_longer_appears_in_key_list(self):
+        self.share()
+        alices = self.key_from(self.jocal("key", "add", "alice").stdout)
+        self.request("/v1/models", alices)
+        self.jocal("key", "revoke", "alice")
+        self.request("/v1/models", alices)
+        self.assertEqual(list(self.key_list()), [self.whoami()])
+
     def test_status_shows_the_share_and_its_keys(self):
         self.share()
         self.jocal("key", "add", "alice")
