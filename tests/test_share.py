@@ -55,6 +55,11 @@ class Share(JocalTest):
         self.assertEqual(oct((self.state / "share" / "keys").stat().st_mode & 0o777), "0o600")
         self.assertNotIn("jocal connect", self.share().stdout)   # a second share makes no new key
 
+    def test_the_key_the_first_share_makes_is_worded_as_yours(self):
+        out = self.share().stdout
+        self.assertIn("a key for you", out)
+        self.assertNotIn("their", out)
+
     def test_a_request_without_a_key_or_with_a_wrong_one_is_refused(self):
         self.share()
         self.assertEqual(self.request("/v1/models")[0], 401)

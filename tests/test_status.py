@@ -1,8 +1,9 @@
 """`jocal status`: runtime state, loaded models, leases, disk and model-count budgets, pin drift and instruction size."""
 
+import subprocess
 import unittest
 
-from harness import JocalTest
+from harness import JOCAL, JocalTest
 
 
 class StatusTest(JocalTest):
@@ -169,6 +170,21 @@ class Instructions(StatusTest):
         (self.project / "AGENTS.md").write_text("x" * 6000)   # both load it: one line, not two
         r = self.jocal("status")
         self.assertEqual(len([w for w in self.warnings(r) if "tokens" in w]), 1)
+
+
+class Pipe(StatusTest):
+    def setUp(self):
+        super().setUp()
+        self.write_conf(f"MODELS_DIR={self.models}")
+        self.start_runtime(loaded=["Qwen3.5-9B-MLX-4bit"])
+
+    def test_status_piped_to_head_prints_its_first_line_and_no_traceback(self):
+        self.jocal("status")   # a first run writes the starter LOCAL.md and says so on stderr
+        p = subprocess.run(["bash", "-c", f"'{JOCAL}' status | head -1"], env=self.env | {"PWD": str(self.project)},
+                           cwd=self.project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(p.stdout, f"runtime: up (http://127.0.0.1:{self.port})\n")
+        self.assertEqual(p.stderr, "")
 
 
 if __name__ == "__main__":

@@ -524,7 +524,7 @@ PY
   if [ -s "$SHARE_DIR/keys" ]; then
     echo "jocal: keys: $(cut -f1 "$SHARE_DIR/keys" | tr '\n' ' ')— add a teammate with: jocal key add <name>"
   else
-    key_add "$(id -un)"
+    key_add "$(id -un)" yours
   fi
 }
 
@@ -559,6 +559,7 @@ key() {
 has_key() { awk -F '\t' -v n="$1" '$1 == n {found = 1} END {exit !found}' "$SHARE_DIR/keys" 2>/dev/null; }
 
 # A new key for person $1: only its hash is stored; the key is printed once, in the line they run to connect.
+# With $2 = yours, the key is the share owner's own and is worded as theirs.
 key_add() {
   valid_name "$1" || { echo "jocal: a person's name has only letters, digits, . _ @ and -" >&2; exit 2; }
   mkdir -p "$SHARE_DIR"; touch "$SHARE_DIR/keys"; chmod 600 "$SHARE_DIR/keys"
@@ -570,10 +571,14 @@ key_add() {
   url=$(share_url) || url=
   if [ -n "$url" ]; then
     host=${url#https://}; host=${host%%.*}
-    echo "jocal: a key for $1. On their machine (on your tailnet: same tailnet, or share this device with them), run:"
+    if [ "${2:-}" = yours ]; then
+      echo "jocal: a key for you ($1). On another of your machines on this tailnet, run:"
+    else
+      echo "jocal: a key for $1. On their machine (on your tailnet: same tailnet, or share this device with them), run:"
+    fi
     echo "  jocal connect $host $url $secret"
   else
-    echo "jocal: a key for $1 (shown once): $secret"
+    echo "jocal: a key for $([ "${2:-}" = yours ] && echo "you ($1)" || echo "$1") (shown once): $secret"
     echo "jocal: jocal share prints the URL to connect to"
   fi
 }
@@ -1017,7 +1022,9 @@ case $CMD in
   key) key "$@" ;;
   connect) connect "$@" ;;
   disconnect) disconnect "$@" ;;
-  status) status ;;
+  # Collected, then written once: a pipe closed early (| head -1) ends jocal on that one write, quietly, instead of
+  # breaking a python3 helper's pipe midway and printing its traceback.
+  status) out=$(status); printf '%s\n' "$out" ;;
   doctor) doctor ;;
   fetch) fetch "$@" ;;
   *) sed -n 2,11p "$0"; exit 2 ;;
