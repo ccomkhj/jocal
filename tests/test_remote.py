@@ -3,11 +3,14 @@ front of the fake runtime, reached at http://127.0.0.1 the way a tailnet URL wou
 
 import hashlib
 import json
+import os
+import pty
+import shutil
 import subprocess
 import sys
 import unittest
 
-from harness import REPO, JocalTest, free_port
+from harness import REPO, JocalTest, free_port, make_invite
 
 KEY = "jk_test-key_123"
 
@@ -35,8 +38,9 @@ class Remote(JocalTest):
                                              capture_output=True).returncode == 0, "the gate")
         self.remote_file = self.config.parent / "remotes" / "box"
 
-    def connect(self, key=KEY):
-        return self.jocal("connect", "box", self.url, key)
+    def connect(self, key=KEY, name="box", url=None):
+        """`jocal connect <name>` with the invite piped in, as from a script or a password manager."""
+        return self.jocal("connect", name, input=make_invite(url or self.url, key) + "\n")
 
     # connect
 
@@ -56,16 +60,58 @@ class Remote(JocalTest):
         self.assertFalse(self.remote_file.exists())
 
     def test_an_unreachable_remote_saves_nothing_and_points_at_tailscale(self):
-        r = self.jocal("connect", "box", f"http://127.0.0.1:{free_port()}", KEY)
+        r = self.connect(url=f"http://127.0.0.1:{free_port()}")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("tailscale status", r.stderr)
         self.assertFalse(self.remote_file.exists())
 
     def test_plain_http_outside_the_tailnet_is_refused(self):
         for url in ("http://example.com:8443", "http://192.168.1.5:8001"):
-            r = self.jocal("connect", "box", url, KEY)
+            r = self.connect(url=url)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("unencrypted", r.stderr)
+
+    def test_on_a_terminal_connect_prompts_for_the_invite_without_echoing_it(self):
+        invite = make_invite(self.url, KEY)
+        primary, secondary = pty.openpty()
+        proc = subprocess.Popen([str(REPO / "jocal"), "connect", "box"], stdin=secondary, stdout=secondary,
+                                stderr=secondary, cwd=self.project, env=self.env | {"PWD": str(self.project)})
+        os.close(secondary)
+        seen = b""
+        while b"paste the invite" not in seen:
+            seen += os.read(primary, 1024)
+        os.write(primary, invite.encode() + b"\n")
+        while True:   # read while it runs: macOS drops what is unread when the terminal closes
+            try:
+                chunk = os.read(primary, 1024)
+            except OSError:   # the terminal closed with the process
+                break
+            if not chunk:
+                break
+            seen += chunk
+        os.close(primary)
+        self.assertEqual(proc.wait(timeout=20), 0)
+        self.assertIn(b"connected to box", seen)
+        self.assertNotIn(KEY.encode(), seen)
+        self.assertNotIn(invite.encode(), seen)
+        self.assertEqual(self.remote_file.read_text(), f"{self.url}\n{KEY}\n")
+
+    def test_a_key_or_url_given_as_an_argument_is_refused_with_the_new_usage(self):
+        for args in (("box", self.url, KEY), ("box", make_invite(self.url, KEY))):
+            r = self.jocal("connect", *args)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("usage: jocal connect <name>", r.stderr)
+            self.assertIn("paste", r.stderr)
+            self.assertFalse(self.remote_file.exists())
+
+    def test_a_malformed_invite_is_refused_as_such(self):
+        for bad in ("", KEY, "jocal-invite-not!base64", make_invite(self.url, "jk bad key"),
+                    make_invite("ftp://box", KEY)[:-3]):
+            r = self.jocal("connect", "box", input=bad + "\n")
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("not an invite", r.stderr)
+            self.assertNotIn("Tailscale", r.stderr)
+            self.assertFalse(self.remote_file.exists())
 
     def test_disconnect_forgets_the_remote(self):
         self.connect()
@@ -78,7 +124,7 @@ class Remote(JocalTest):
         keys = self.tmp / "server" / "keys"
         keys.write_text(keys.read_text() + f"you\t{hashlib.sha256(other_key.encode()).hexdigest()}\t2026-12-11\n")
         self.connect()
-        self.assertEqual(self.jocal("connect", "other", self.url, other_key).returncode, 0)
+        self.assertEqual(self.connect(other_key, name="other").returncode, 0)
         for remote in ("box", "other"):
             for harness in ("pi", "claude"):
                 r = self.jocal(harness, "--remote", remote, "-p", "hi")
@@ -101,6 +147,30 @@ class Remote(JocalTest):
 
     def files_under(self, *dirs):
         return {p: p.read_text(errors="replace") for d in dirs for p in sorted(d.rglob("*")) if p.is_file()}
+
+    def test_the_key_is_in_no_process_arguments_at_connect_session_start_or_status(self):
+        shims, log = self.tmp / "shims", self.tmp / "argv.log"
+        shims.mkdir()
+        for cmd in ("python3", "sed", "grep", "awk", "env", "curl", "cat", "cut", "tr", "mv", "cp", "rm", "mkdir",
+                    "date", "head", "tail", "wc", "stty", "chmod", "touch", "sort", "id", "uname", "basename",
+                    "dirname", "mkfifo", "ps", "readlink"):
+            real = shutil.which(cmd, path=self.env["PATH"])
+            if real:   # records every command line jocal and its helpers start, then runs the real one
+                (shims / cmd).write_text(f'#!/bin/sh\nprintf "%s\\n" "{cmd} $*" >>"{log}"\nexec "{real}" "$@"\n')
+                (shims / cmd).chmod(0o755)
+        self.env["PATH"] = f"{shims}{os.pathsep}{self.env['PATH']}"
+        self.write_conf("REMOTE=box")
+        doc = self.project / "doc.txt"
+        doc.write_text("Some text about cats.\n")
+        for args, kw in ((("connect", "box"), {"input": make_invite(self.url, KEY) + "\n"}),
+                         (("pi", "-p", "hi"), {}), (("claude", "-p", "hi"), {}), (("pi", "--explain"), {}),
+                         (("summarise", str(doc), "what animal?"), {}), (("status",), {}), (("doctor",), {})):
+            r = self.jocal(*args, **kw)
+            self.assertIn(r.returncode, (0, 1), (args, r.stderr))
+        self.assertIn("python3", log.read_text())   # the shims did see the helpers
+        seen = [line for line in log.read_text().splitlines() if KEY in line]
+        self.assertEqual(seen, [])
+        self.assertNotIn(KEY, json.dumps(self.pi_run()["argv"]) + json.dumps(self.claude_run()["argv"]))
 
     # sessions
 
