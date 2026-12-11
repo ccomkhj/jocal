@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""Fake Tailscale CLI. `tailscale status --json` reports this machine as FAKE_TS_NAME (default box.tail1234.ts.net),
+connected; FAKE_TS_STATE sets BackendState (default Running) and FAKE_TS_DOWN=1 makes it fail as with no daemon.
+`tailscale serve ...` appends its argv to $FAKE_RECORD/tailscale.calls; FAKE_TS_SERVE_FAIL=1 makes it fail."""
+import json, os, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+if argv[:1] == ["status"]:
+    if os.environ.get("FAKE_TS_DOWN") == "1":
+        sys.exit("failed to connect to local tailscaled")
+    name = os.environ.get("FAKE_TS_NAME", "box.tail1234.ts.net")
+    print(json.dumps({"BackendState": os.environ.get("FAKE_TS_STATE", "Running"), "Self": {"DNSName": name + "."}}))
+    sys.exit(0)
+with open(Path(os.environ["FAKE_RECORD"]) / "tailscale.calls", "a") as f:
+    f.write(json.dumps(argv) + "\n")
+if argv[:1] == ["serve"] and os.environ.get("FAKE_TS_SERVE_FAIL") == "1":
+    sys.exit("serve: access denied")

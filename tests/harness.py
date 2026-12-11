@@ -46,6 +46,7 @@ class JocalTest(unittest.TestCase):
             "JOCAL_STATE": str(self.state),
             "FAKE_RECORD": str(self.record),
             "TERM": "xterm-256color",
+            "JOCAL_UNAME": "Darwin arm64",   # as on the Mac the suite targets, whatever runs it; tests of Linux set their own
         }
         self.server = None
         self.sessions = []
@@ -61,12 +62,13 @@ class JocalTest(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        pid = self.omlx_pid()
-        if pid:
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
+        for path in ("omlx/pid", "llama-server/pid", "share/pid"):   # runtimes and the key gate jocal started
+            path = self.state / path
+            if path.exists():
+                try:
+                    os.kill(int(path.read_text()), 9)
+                except (OSError, ValueError):
+                    pass
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def write_conf(self, extra=""):
@@ -76,7 +78,8 @@ class JocalTest(unittest.TestCase):
 
     def start_runtime(self, loaded=()):
         """An oMLX that is already running on PORT, started outside jocal, with the `loaded` model ids in memory."""
-        self.server = subprocess.Popen([sys.executable, str(FAKES / "omlx_server.py"), str(self.port), *loaded])
+        self.server = subprocess.Popen([sys.executable, str(FAKES / "omlx_server.py"), str(self.port), *loaded],
+                                       env=os.environ | {"FAKE_RECORD": str(self.record)})
         for _ in range(100):
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{self.port}/v1/models", timeout=1)
@@ -146,6 +149,11 @@ class JocalTest(unittest.TestCase):
 
     def omlx_calls(self):
         path = self.record / "omlx.calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def calls(self, name):
+        """The JSON lines a fake appended to $FAKE_RECORD/<name>."""
+        path = self.record / name
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def messages(self):

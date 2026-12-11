@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # jocal: a local model as a per-session backend (README.md).
-#   jocal pi [--<model key>] [--explain] [pi args]          Pi on the local model
-#   jocal claude [--<model key>] [--explain] [claude args]  Claude Code on the local model
-#   jocal summarise [--<model key>] <file> "<question>"     answer from a document of any length (map-reduce)
-#   jocal up | down [--force]                               start oMLX and hold it up until `down` / stop it
-#   jocal status                                            runtime, leases, budgets, pin drift and warnings
-#   jocal doctor                                            what a first session needs, and how to install what's missing
-#   jocal fetch [--<model key>]                             download a model at its PIN_MODELS commit
+#   jocal pi [--<model key>] [--remote <name> | --local] [--explain] [pi args]          Pi on the local model
+#   jocal claude [--<model key>] [--remote <name> | --local] [--explain] [claude args]  Claude Code on the local model
+#   jocal summarise [--<model key>] [--remote <name>] <file> "<question>"   answer from a document of any length
+#   jocal up [--<model key>] | down [--force]       start the runtime and hold it up until `down` / stop it
+#   jocal share [--<model key>] | unshare           serve the model to your tailnet, one key per person / stop
+#   jocal key add <person> | list | revoke <person> the people who may use this machine's shared model
+#   jocal connect <name> <url> <key> | disconnect <name>   use a model another machine shares (`--remote <name>`)
+#   jocal status | doctor | fetch [--<model key>]   what runs and what's missing / download a model at its pin
 # Plain `pi` and `claude` stay on the cloud model.
 set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -14,7 +15,9 @@ here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 CONFIG=${JOCAL_CONFIG:-$HOME/.config/jocal/jocal.conf}
 STATE=${JOCAL_STATE:-$HOME/.jocal}
 env_pi_bin=${PI_BIN:-} env_omlx_bin=${OMLX_BIN:-} env_claude_bin=${CLAUDE_BIN:-} env_hf_bin=${HF_BIN:-}   # an env override beats the config
+env_llama_bin=${LLAMA_SERVER_BIN:-} env_tailscale_bin=${TAILSCALE_BIN:-}
 env_web_search=${WEB_SEARCH-} env_web_search_set=${WEB_SEARCH+1}   # so does WEB_SEARCH, even empty: on or off for one session
+env_remote=${JOCAL_REMOTE-} env_remote_set=${JOCAL_REMOTE+1}       # and JOCAL_REMOTE over REMOTE
 if [ ! -e "$CONFIG" ]; then
   mkdir -p "$(dirname "$CONFIG")" && cp "$here/jocal.conf" "$CONFIG"
   echo "jocal: wrote a starter config to $CONFIG" >&2
@@ -28,19 +31,43 @@ if [ -n "$LOCAL_INSTRUCTIONS" ] && [ ! -e "$LOCAL_INSTRUCTIONS" ]; then
   echo "jocal: wrote starter local instructions to $LOCAL_INSTRUCTIONS" >&2
 fi
 [ -z "$env_web_search_set" ] || WEB_SEARCH=$env_web_search
+[ -z "$env_remote_set" ] || REMOTE=$env_remote
 URL=http://127.0.0.1:$PORT
 PI_BIN=${env_pi_bin:-${PI_BIN:-pi}}
 OMLX_BIN=${env_omlx_bin:-${OMLX_BIN:-omlx}}
 CLAUDE_BIN=${env_claude_bin:-${CLAUDE_BIN:-claude}}
 HF_BIN=${env_hf_bin:-${HF_BIN:-hf}}
+LLAMA_SERVER_BIN=${env_llama_bin:-${LLAMA_SERVER_BIN:-llama-server}}
+TAILSCALE_BIN=${env_tailscale_bin:-${TAILSCALE_BIN:-tailscale}}
+
+# The runtime that serves models on this machine: oMLX on Apple Silicon, llama-server anywhere else (a Linux GPU box).
+# Each has its own models (MLX folders for oMLX, GGUF files for llama-server) and its own state dir.
+PLATFORM=${JOCAL_UNAME:-$(uname -sm)}
+if [ "$PLATFORM" = "Darwin arm64" ]; then HERE_NAME="this Mac"; else HERE_NAME="this machine"; fi
+if [ "$RUNTIME" = auto ]; then
+  if [ "$PLATFORM" = "Darwin arm64" ]; then RUNTIME=omlx; else RUNTIME=llama-server; fi
+fi
+case $RUNTIME in
+  omlx) RUNTIME_BIN=$OMLX_BIN RUNTIME_NAME=oMLX ;;
+  llama-server) RUNTIME_BIN=$LLAMA_SERVER_BIN RUNTIME_NAME=llama-server
+    MODELS=$GGUF_MODELS PIN_MODELS=$PIN_GGUF_MODELS MODELS_DIR=$GGUF_MODELS_DIR ;;
+  *) echo "jocal: RUNTIME=$RUNTIME in $CONFIG is not one jocal knows (auto, omlx or llama-server)" >&2; exit 2 ;;
+esac
+RUNTIME_HOME=$STATE/$RUNTIME   # the runtime's base path: its settings, cache, log and jocal's pid file
+SHARE_DIR=$STATE/share         # `jocal share`: the key gate's keys, info, pid, url and access log
+REMOTES_DIR=$(dirname "$CONFIG")/remotes   # `jocal connect`: one file per remote, its URL and key (mode 600)
+REMOTE_KEY=''
+
 # The read budget in tokens (chars/4), the same for both harnesses: the window less the answer (MAX_OUT) and 8K for
-# the system prompt, instructions and the turns around the read; ~20K at CTX=32768.
-READ_CAP=$(( CTX - MAX_OUT - 8192 ))
-[ "$READ_CAP" -gt 0 ] || {
-  echo "jocal: CTX=$CTX leaves no read budget after MAX_OUT=$MAX_OUT and 8192 for the prompt; raise CTX or lower MAX_OUT in $CONFIG" >&2
-  exit 2
+# the system prompt, instructions and the turns around the read; ~20K at CTX=32768. A remote's budget comes from it.
+set_read_cap() {
+  READ_CAP=$(( CTX - MAX_OUT - 8192 ))
+  [ "$READ_CAP" -gt 0 ] || {
+    echo "jocal: CTX=$CTX leaves no read budget after MAX_OUT=$MAX_OUT and 8192 for the prompt; raise CTX or lower MAX_OUT${REMOTE:+ on $REMOTE} in $CONFIG" >&2
+    exit 2
+  }
 }
-OMLX_HOME=$STATE/omlx   # oMLX's base path: its model settings, paged cache, log and jocal's pid file
+set_read_cap
 
 # A model key is a lowercase word with a digit in it (4b, 9b), so `--<key>` can't be taken for a harness flag.
 is_key() { [[ $1 =~ ^[a-z0-9][a-z0-9._-]*$ && $1 == *[0-9]* ]]; }
@@ -55,49 +82,170 @@ done
 
 model_id() { local i; for i in "${!KEYS[@]}"; do [ "${KEYS[i]}" = "$1" ] && { echo "${IDS[i]}"; return; }; done; return 1; }
 
-# Leading jocal arguments set KEY; the rest are left in ARGS for the harness, unchanged.
+# Leading jocal arguments set KEY, EXPLAIN and REMOTE; the rest are left in ARGS for the harness, unchanged.
 # A `--<word>` where the word could be a key is a model flag; anything else ends the jocal arguments.
+# `--remote <name>` runs on a model another machine shares (jocal connect), `--local` on this one whatever REMOTE says.
+# With a remote, the model keys, window and output budget are the remote's, so the key is checked against those.
 parse_args() {
-  KEY=${KEYS[0]} EXPLAIN=
+  KEY='' EXPLAIN=''
   while [ $# -gt 0 ]; do
     if [ "$1" = --explain ]; then EXPLAIN=1
-    elif [[ $1 == --* ]] && is_key "${1#--}"; then
-      KEY=${1#--}
-      model_id "$KEY" >/dev/null || { echo "jocal: unknown model '--$KEY' (known keys: ${KEYS[*]})" >&2; exit 2; }
+    elif [ "$1" = --local ]; then REMOTE=''
+    elif [ "$1" = --remote ]; then
+      [ -z "${LOCAL_ONLY:-}" ] || { echo "jocal: $CMD runs on this machine only; --remote doesn't apply" >&2; exit 2; }
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "jocal: --remote needs a name (known: $(remote_names))" >&2; exit 2; }
+      REMOTE=$2; shift
+    elif [[ $1 == --* ]] && is_key "${1#--}"; then KEY=${1#--}
     else break; fi
     shift
   done
   ARGS=("$@")
+  [ -z "$REMOTE" ] || use_remote "$REMOTE"
+  if [ -z "$KEY" ]; then KEY=${KEYS[0]}
+  else model_id "$KEY" >/dev/null || {
+    echo "jocal: unknown model '--$KEY' (known keys${REMOTE:+ on $REMOTE}: ${KEYS[*]})" >&2; exit 2; }
+  fi
 }
 
-# A session of harness $1 (pi or claude): its profile, banner, title and lease around the harness run.
+# For commands that act on this machine only (up, share, fetch): no remote, from the config or the flags.
+parse_local_args() { REMOTE='' LOCAL_ONLY=1; parse_args "$@"; }
+
+# ---------------------------------------------------------------------------------------------------------------
+# Remotes: a model another machine shares with `jocal share`, reached over Tailscale with a key of one's own.
+# A remote is $REMOTES_DIR/<name>: line 1 its URL, line 2 the key. use_remote points the session at it.
+# ---------------------------------------------------------------------------------------------------------------
+
+remote_names() {
+  local f names=()
+  for f in "$REMOTES_DIR"/*; do [ -f "$f" ] && names+=("${f##*/}"); done
+  if [ ${#names[@]} -eq 0 ]; then echo "none; add one with jocal connect"; else comma_list "${names[@]}"; fi
+}
+
+valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]]; }
+
+# Asks the remote at URL $1 with key $2 for its /jocal/info and prints shell assignments for KEYS, IDS, CTX, MAX_OUT
+# and REMOTE_RUNTIME; on failure prints why on stderr and fails.
+remote_info() {
+  python3 - "$1" "$2" <<'PY'
+import json, re, shlex, sys, urllib.error, urllib.request
+url, key = sys.argv[1], sys.argv[2]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # a tailnet name is never behind a proxy
+req = urllib.request.Request(url + "/jocal/info", headers={"Authorization": f"Bearer {key}"})
+try:
+    info = json.load(opener.open(req, timeout=10))
+except urllib.error.HTTPError as e:
+    sys.exit(f"jocal: {url} refused the key ({e.code}); ask its owner for a new one (jocal key add <you>)"
+             if e.code == 401 else f"jocal: {url} answered {e.code} for /jocal/info; is it a jocal share?")
+except (urllib.error.URLError, OSError, ValueError) as e:
+    sys.exit(f"jocal: can't reach {url} ({getattr(e, 'reason', e)}); is Tailscale up here and there? (tailscale status)")
+try:
+    models = [(k, i) for k, i in info["models"]]
+    ctx, out, runtime = int(info["ctx"]), int(info["max_out"]), str(info["runtime"])
+    assert models and all(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", k) and re.fullmatch(r"[A-Za-z0-9._@/:-]+", i)
+                          for k, i in models)
+except (KeyError, TypeError, ValueError, AssertionError):
+    sys.exit(f"jocal: {url}/jocal/info is not what jocal share serves")
+print("KEYS=(" + " ".join(shlex.quote(k) for k, _ in models) + ")")
+print("IDS=(" + " ".join(shlex.quote(i) for _, i in models) + ")")
+print(f"CTX={ctx} MAX_OUT={out} REMOTE_RUNTIME={shlex.quote(runtime)}")
+PY
+}
+
+# Points this run at remote $1: URL, REMOTE_KEY, and the remote's models, window and read budget.
+use_remote() {
+  local file=$REMOTES_DIR/$1 info
+  valid_name "$1" && [ -f "$file" ] || { echo "jocal: no remote named '$1' (known: $(remote_names))" >&2; exit 2; }
+  URL=$(sed -n 1p "$file") REMOTE_KEY=$(sed -n 2p "$file")
+  info=$(remote_info "$URL" "$REMOTE_KEY") || exit 1
+  eval "$info"   # only shell-quoted values from remote_info
+  set_read_cap
+}
+
+# A URL jocal will send prompts to: https anywhere, plain http only inside the tailnet (WireGuard encrypts it there)
+# or on this machine. Prints why not, and fails, for anything else.
+check_remote_url() {
+  python3 - "$1" <<'PY'
+import ipaddress, sys
+from urllib.parse import urlsplit
+url = sys.argv[1]
+try:
+    u = urlsplit(url)
+    host = u.hostname or ""
+    u.port
+except ValueError:
+    sys.exit(f"jocal: {url} is not a URL")
+if u.scheme == "https" and host:
+    sys.exit(0)
+if u.scheme != "http" or not host:
+    sys.exit(f"jocal: {url} is not an http(s) URL; use the one `jocal share` printed")
+try:
+    ip = ipaddress.ip_address(host)
+    inside = ip.is_loopback or ip in ipaddress.ip_network("100.64.0.0/10") or ip in ipaddress.ip_network("fd7a:115c:a1e0::/48")
+except ValueError:
+    inside = host == "localhost" or host.endswith(".ts.net")
+if not inside:
+    sys.exit(f"jocal: {url} is plain http outside your tailnet, so prompts would cross the network unencrypted; "
+             "use the https URL `jocal share` printed")
+PY
+}
+
+# `jocal connect <name> <url> <key>`: checks the key against the remote, then saves it as remote <name>.
+connect() {
+  [ $# -eq 3 ] || { echo "usage: jocal connect <name> <url> <key>   (the line \`jocal share\` or \`jocal key add\` printed)" >&2; exit 2; }
+  local name=$1 url=${2%/} key=$3 info
+  valid_name "$name" || { echo "jocal: a remote name has only letters, digits, . _ @ and -" >&2; exit 2; }
+  [[ $key =~ ^[A-Za-z0-9_-]+$ ]] || { echo "jocal: that key has characters a jocal key never has" >&2; exit 2; }
+  check_remote_url "$url" || exit 2
+  info=$(remote_info "$url" "$key") || exit 1
+  eval "$info"
+  mkdir -p "$REMOTES_DIR"
+  (umask 077; printf '%s\n%s\n' "$url" "$key" >"$REMOTES_DIR/$name.tmp") && mv -f "$REMOTES_DIR/$name.tmp" "$REMOTES_DIR/$name"
+  echo "jocal: connected to $name ($url): $(comma_list "${KEYS[@]}") on $REMOTE_RUNTIME, ${CTX} token window"
+  if [ "$REMOTE" = "$name" ]; then echo "jocal: REMOTE=$name is your default, so jocal pi runs there"
+  else echo "jocal: run a session there with: jocal pi --remote $name   (or set REMOTE=$name in $CONFIG)"; fi
+}
+
+disconnect() {
+  { [ $# -eq 1 ] && valid_name "$1"; } || { echo "usage: jocal disconnect <name>" >&2; exit 2; }
+  [ -f "$REMOTES_DIR/$1" ] || { echo "jocal: no remote named '$1' (known: $(remote_names))" >&2; exit 2; }
+  rm -f "$REMOTES_DIR/$1"
+  echo "jocal: forgot $1 and its key"
+  [ "$REMOTE" != "$1" ] || echo "jocal: warning: REMOTE=$1 is still set in $CONFIG; sessions will fail until you change it" >&2
+}
 
 # A session of harness $1 (pi or claude): its plan, banner and title around the leased harness run.
 session() {
   local harness=$1; shift
   parse_args "$@"; set -- ${ARGS[@]+"${ARGS[@]}"}
   profile "$harness" "$KEY" "$@"
-  local model banner; model=$(model_id "$KEY")
-  banner="JOCAL · $harness · $KEY ($model) · oMLX $URL · prompts stay on this Mac${PLAN_OUTBOUND:+, except $PLAN_OUTBOUND}${PLAN_WARNING:+ · $PLAN_WARNING}"
-  [ -z "$EXPLAIN" ] || { echo "$banner"; echo; explain "$@"; return; }
+  local model banner where; model=$(model_id "$KEY")
+  if [ -n "$REMOTE" ]; then where="remote $REMOTE $URL · prompts go to $REMOTE only"
+  else where="$RUNTIME_NAME $URL · prompts stay on $HERE_NAME"; fi
+  banner="JOCAL · $harness · $KEY ($model)${REMOTE:+ @ $REMOTE} · $where${PLAN_OUTBOUND:+, except $PLAN_OUTBOUND}${PLAN_WARNING:+ · $PLAN_WARNING}"
+  [ -z "$EXPLAIN" ] || { echo "$banner"; echo; explain "$@" | mask_key; return; }
   printf '\e[7m %s \e[0m\n' "$banner" >&2   # stderr, so `-p` output on stdout stays clean
-  local opts=(--title "JOCAL · $harness · $KEY")
+  local opts=(--title "JOCAL · $harness · $KEY${REMOTE:+ @ $REMOTE}")
   [ -z "$PLAN_STDERR_DROP" ] || opts+=(--drop-stderr "$PLAN_STDERR_DROP")
   leased_exec "$harness $KEY" "${opts[@]}" -- env "${PLAN_ENV[@]}" "${PLAN_CMD[@]}" "$@"
+}
+
+# The remote's key never reaches the terminal: --explain shows <key from REMOTES_DIR/name> in its place.
+mask_key() {
+  if [ -n "$REMOTE_KEY" ]; then sed "s|$REMOTE_KEY|<key from $REMOTES_DIR/$REMOTE>|g"; else cat; fi
 }
 
 # Map-reduce over a document (summarise.py), under a lease like a session; notes go to $STATE/summaries/.
 summarise() {
   parse_args "$@"; set -- ${ARGS[@]+"${ARGS[@]}"}
   if [ -n "$EXPLAIN" ] || [ $# -ne 2 ] || [ -z "$2" ]; then
-    echo 'usage: jocal summarise [--<model key>] <file> "<question>"' >&2; exit 2
+    echo 'usage: jocal summarise [--<model key>] [--remote <name>] <file> "<question>"' >&2; exit 2
   fi
   [ -f "$1" ] || { echo "jocal: no such file: $1" >&2; exit 2; }
   [ -s "$1" ] || { echo "jocal: $1 is empty" >&2; exit 2; }
   local model notes; model=$(model_id "$KEY")
   notes=$STATE/summaries/$(date +%Y%m%d-%H%M%S)-$$-$(basename "$1").md
   mkdir -p "$STATE/summaries"
-  leased_exec "summarise $KEY" -- \
+  leased_exec "summarise $KEY" -- env JOCAL_API_KEY="$REMOTE_KEY" \
     python3 "$here/summarise.py" "$1" "$2" --url "$URL" --model "$model" --notes "$notes" --max-out "$MAX_OUT"
 }
 
@@ -107,6 +255,7 @@ summarise() {
 # A lease is $STATE/leases/<jocal pid>: line 1 what holds it (`pi 4b`), line 2 the child's pid once it runs.
 # A lease is live while either pid is. The runtime is stopped when the last lease goes (STOP_RUNTIME=last-exit),
 # unless it was started or claimed by `jocal up`, which holds it until `jocal down`.
+# A run on a remote (REMOTE set) takes no lease and starts nothing here: the remote's owner runs its runtime.
 # ---------------------------------------------------------------------------------------------------------------
 
 # Runs the command after `--` under a lease named $1, starting the runtime first, and exits with the command's
@@ -123,10 +272,10 @@ leased_exec() {
     esac
   done
   # The lease comes before `up`, so a session ending meanwhile doesn't stop the runtime under us.
-  mkdir -p "$STATE/leases"; echo "$label" >"$STATE/leases/$$"
+  [ -n "$REMOTE" ] || { mkdir -p "$STATE/leases"; echo "$label" >"$STATE/leases/$$"; }
   trap leased_exit EXIT
   trap 'leased_signal 129' HUP; trap 'leased_signal 130' INT; trap 'leased_signal 143' TERM
-  up
+  [ -n "$REMOTE" ] || up
   [ -z "$LEASED_TITLE" ] || printf '\e]0;%s\a' "$LEASED_TITLE" >&2
   # A child, not exec, so the traps run; in the background, so a signal to the wrapper isn't held until it exits.
   # The explicit <&0 keeps the terminal as its stdin (a background job gets /dev/null otherwise). Its pid goes into
@@ -139,7 +288,7 @@ leased_exec() {
     "$@" <&0 2>"$STATE/stderr.$$" &
   fi
   LEASED_CHILD=$!
-  echo "$LEASED_CHILD" >>"$STATE/leases/$$"
+  [ -n "$REMOTE" ] || echo "$LEASED_CHILD" >>"$STATE/leases/$$"
   wait "$LEASED_CHILD" || status=$?
   LEASED_CHILD=
   [ -z "$filter" ] || wait "$filter" || true
@@ -158,7 +307,7 @@ leased_signal() {
 leased_exit() {
   [ -z "$LEASED_TITLE" ] || printf '\e]0;\a' >&2
   rm -f "$STATE/leases/$$" "$STATE/stderr.$$"
-  if [ "$STOP_RUNTIME" = last-exit ] && [ -e "$OMLX_HOME/pid" ] && [ ! -e "$OMLX_HOME/held" ]; then
+  if [ -z "$REMOTE" ] && [ "$STOP_RUNTIME" = last-exit ] && [ -e "$RUNTIME_HOME/pid" ] && [ ! -e "$RUNTIME_HOME/held" ]; then
     runtime_lock
     [ -n "$(live_leases)" ] || stop_runtime 2>/dev/null || true
     runtime_unlock
@@ -167,31 +316,51 @@ leased_exit() {
 
 runtime_up() { curl -sf -m 2 --noproxy '*' "$URL/v1/models" >/dev/null 2>&1; }
 
-# Starts oMLX unless PORT already answers, and waits for it to be ready. The check is made under the runtime lock,
-# so an oMLX that is being stopped isn't taken for up. `up --hold` (jocal up) marks the runtime as held by hand:
-# a last session exit leaves it running, and only `jocal down` stops it.
+# Starts the runtime unless PORT already answers, and waits for it to be ready. The check is made under the runtime
+# lock, so a runtime that is being stopped isn't taken for up. `up --hold` (jocal up) marks the runtime as held by
+# hand: a last session exit leaves it running, and only `jocal down` stops it.
+# oMLX serves every model in MODELS and loads each on demand. llama-server serves one, KEY's (the default model
+# unless a `--<key>` said otherwise); a session on another key while it runs is refused, naming the one it serves.
 up() {
   local hold=; [ "${1:-}" != --hold ] || hold=1
-  mkdir -p "$OMLX_HOME/cache"
+  local key=${KEY:-${KEYS[0]}} cmd
+  mkdir -p "$RUNTIME_HOME/cache"
   runtime_lock
-  if runtime_up; then [ -z "$hold" ] || touch "$OMLX_HOME/held"; runtime_unlock; return 0; fi
-  rm -f "$OMLX_HOME/held"   # a fresh runtime is held only when this is `jocal up`
-  python3 - "$OMLX_HOME/model_settings.json" "$CTX" "${IDS[@]}" <<'PY'
+  if runtime_up; then
+    [ -z "$hold" ] || touch "$RUNTIME_HOME/held"
+    runtime_unlock
+    served_key_is "$key"
+    return 0
+  fi
+  rm -f "$RUNTIME_HOME/held" "$RUNTIME_HOME/model"   # a fresh runtime is held only when this is `jocal up`
+  if [ "$RUNTIME" = omlx ]; then
+    python3 - "$RUNTIME_HOME/model_settings.json" "$CTX" "${IDS[@]}" <<'PY'
 import json, sys
 path, ctx, models = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 off = {"max_context_window": ctx, "enable_thinking": False, "chat_template_kwargs": {"enable_thinking": False},
        "forced_ct_kwargs": ["enable_thinking"]}   # forced: Claude Code asks for thinking otherwise
 json.dump({"version": 1, "models": {m: off for m in models}}, open(path, "w"), indent=1)
 PY
-  local log=$OMLX_HOME/serve.log
-  echo "jocal: starting oMLX on $URL (log: $log)" >&2
+    cmd=(env OMLX_BASE_PATH="$RUNTIME_HOME" HF_HUB_OFFLINE=1
+         "$OMLX_BIN" serve --model-dir "$MODELS_DIR" --port "$PORT" --no-hf-cache --memory-guard-gb "$RAM_GB"
+         --paged-ssd-cache-dir "$RUNTIME_HOME/cache" --paged-ssd-cache-max-size "${PROMPT_CACHE_GB}GB")
+  else
+    local id gguf; id=$(model_id "$key")
+    gguf=$(model_gguf "$id") || { runtime_unlock; echo "jocal: no .gguf in $MODELS_DIR/$id; fetch it with: jocal fetch --$key" >&2; exit 1; }
+    # Loopback only: `jocal share` puts the key gate in front of it. SLOTS sessions at once, each with a CTX window;
+    # thinking off, as with oMLX; every layer on the GPU (a CPU-only build ignores it).
+    cmd=(env LLAMA_OFFLINE=1 "$LLAMA_SERVER_BIN" --model "$gguf" --alias "$id" --host 127.0.0.1 --port "$PORT"
+         --ctx-size $(( CTX * SLOTS )) --parallel "$SLOTS" --n-gpu-layers 999 --jinja
+         --chat-template-kwargs '{"enable_thinking": false}')
+    echo "$key" >"$RUNTIME_HOME/model"
+  fi
+  local log=$RUNTIME_HOME/serve.log
+  echo "jocal: starting $RUNTIME_NAME on $URL (log: $log)" >&2
   # Its own session, so the shell prints no job message and a Ctrl-C in the terminal never reaches it.
-  OMLX_BASE_PATH=$OMLX_HOME HF_HUB_OFFLINE=1 python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
-    "$OMLX_BIN" serve --model-dir "$MODELS_DIR" --port "$PORT" --no-hf-cache --memory-guard-gb "$RAM_GB" \
-    --paged-ssd-cache-dir "$OMLX_HOME/cache" --paged-ssd-cache-max-size "${PROMPT_CACHE_GB}GB" </dev/null >>"$log" 2>&1 &
+  python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "${cmd[@]}" </dev/null >>"$log" 2>&1 &
   local pid=$! i
-  echo "$pid" >"$OMLX_HOME/pid"
-  [ -z "$hold" ] || touch "$OMLX_HOME/held"
+  echo "$pid" >"$RUNTIME_HOME/pid"
+  [ -z "$hold" ] || touch "$RUNTIME_HOME/held"
   for ((i = 0; i < 300; i++)); do   # ~60 s
     runtime_up && { runtime_unlock; return 0; }
     kill -0 "$pid" 2>/dev/null || break
@@ -199,15 +368,34 @@ PY
   done
   stop_runtime >/dev/null 2>&1 || true
   runtime_unlock
-  echo "jocal: oMLX did not come up on $URL; see $log" >&2
+  echo "jocal: $RUNTIME_NAME did not come up on $URL; see $log" >&2
   exit 1
+}
+
+# llama-server serves one model: fails, naming it, when the one jocal started serves a key other than $1.
+served_key_is() {
+  local served
+  [ "$RUNTIME" = llama-server ] || return 0
+  served=$(cat "$RUNTIME_HOME/model" 2>/dev/null) || return 0
+  [ "$served" = "$1" ] && return 0
+  echo "jocal: llama-server is serving $served ($(model_id "$served" || echo '?')), not $1; use --$served, or jocal down first" >&2
+  exit 1
+}
+
+# The model file in folder MODELS_DIR/$1: its one .gguf that isn't a vision projector (mmproj).
+model_gguf() {
+  local f
+  for f in "$MODELS_DIR/$1"/*.gguf; do
+    [ -f "$f" ] && [[ ${f##*/} != mmproj* ]] && { echo "$f"; return 0; }
+  done
+  return 1
 }
 
 # One start or stop at a time: a session starting meanwhile waits for this oMLX instead of starting a second one,
 # or for a stop to finish instead of taking the stopping oMLX for up. The lock holds its holder's pid, so one left
 # by a killed jocal is taken over, and a jocal that already holds it (a signal during `up`) takes it again at once.
 runtime_lock() {
-  local lock=$OMLX_HOME/lock holder
+  local lock=$RUNTIME_HOME/lock holder
   until (set -o noclobber; echo $$ >"$lock") 2>/dev/null; do
     holder=$(cat "$lock" 2>/dev/null) || true
     [ "$holder" != $$ ] || return 0
@@ -216,17 +404,22 @@ runtime_lock() {
   done
 }
 
-runtime_unlock() { rm -f "$OMLX_HOME/lock"; }
+runtime_unlock() { rm -f "$RUNTIME_HOME/lock"; }
 
 # `jocal down`: refuses while a session holds a lease, unless --force. Under the runtime lock, like a last exit.
 down() {
   local live status=0
-  mkdir -p "$OMLX_HOME"
+  mkdir -p "$RUNTIME_HOME"
   runtime_lock
   live=$(live_leases)
+  if sharing && [ "${1:-}" != --force ]; then
+    runtime_unlock
+    echo "jocal: this machine shares its model (jocal share); jocal unshare first, or use down --force" >&2
+    exit 1
+  fi
   if [ -n "$live" ] && [ "${1:-}" != --force ]; then
     runtime_unlock
-    echo "jocal: sessions still use oMLX (lease pids: $(echo "$live" | tr '\n' ' ')); stop them, or use down --force" >&2
+    echo "jocal: sessions still use $RUNTIME_NAME (lease pids: $(echo "$live" | tr '\n' ' ')); stop them, or use down --force" >&2
     exit 1
   fi
   stop_runtime || status=$?
@@ -248,19 +441,141 @@ live_leases() {
 # What lease $1 (a jocal pid) holds, like `pi 4b`.
 lease_holder() { head -n 1 "$STATE/leases/$1" 2>/dev/null; }
 
-# Stops the oMLX that jocal started (the one in the pid file); one started some other way is left alone.
+# Stops the runtime that jocal started (the one in the pid file); one started some other way is left alone.
 stop_runtime() {
   local pid i
-  pid=$(cat "$OMLX_HOME/pid" 2>/dev/null) || { echo "jocal: no oMLX started by jocal" >&2; return 1; }
-  rm -f "$OMLX_HOME/pid" "$OMLX_HOME/held"
-  if [[ $(ps -p "$pid" -o command= 2>/dev/null) != *omlx* ]]; then
-    echo "jocal: no oMLX started by jocal is running (pid $pid is gone; its pid file is removed)" >&2
+  pid=$(cat "$RUNTIME_HOME/pid" 2>/dev/null) || { echo "jocal: no $RUNTIME_NAME started by jocal" >&2; return 1; }
+  rm -f "$RUNTIME_HOME/pid" "$RUNTIME_HOME/held" "$RUNTIME_HOME/model"
+  if [[ $(ps -p "$pid" -o command= 2>/dev/null) != *"${RUNTIME_BIN##*/}"* ]]; then
+    echo "jocal: no $RUNTIME_NAME started by jocal is running (pid $pid is gone; its pid file is removed)" >&2
     return 1
   fi
   kill "$pid" 2>/dev/null || true
   for ((i = 0; i < 40; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
   kill -9 "$pid" 2>/dev/null || true
-  echo "jocal: oMLX stopped" >&2
+  echo "jocal: $RUNTIME_NAME stopped" >&2
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Sharing: `jocal share` serves this machine's runtime to the tailnet. The runtime stays on loopback; share.py, the
+# key gate, listens on 127.0.0.1:SHARE_PORT and `tailscale serve` publishes it at https://<this machine>.<tailnet>.ts.net
+# :SHARE_HTTPS_PORT. Only tailnet devices reach it, and each request needs a person's key ($SHARE_DIR/keys holds
+# name, sha256 and date; the key itself is shown once, by `jocal key add`).
+# ---------------------------------------------------------------------------------------------------------------
+
+sharing() { [ -e "$SHARE_DIR/pid" ] && kill -0 "$(cat "$SHARE_DIR/pid" 2>/dev/null)" 2>/dev/null; }
+
+gate_up() { curl -sf -m 2 --noproxy '*' "http://127.0.0.1:$SHARE_PORT/jocal/ping" >/dev/null 2>&1; }
+
+# This machine's tailnet name (box.tailnet.ts.net), or fail with why on stderr.
+tailnet_name() {
+  local json
+  command -v "$TAILSCALE_BIN" >/dev/null || {
+    echo "jocal: Tailscale is missing; install it (https://tailscale.com/download) and run: tailscale up" >&2; return 1; }
+  json=$("$TAILSCALE_BIN" status --json 2>/dev/null) || { echo "jocal: Tailscale isn't running here; run: tailscale up" >&2; return 1; }
+  python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+name = (s.get("Self") or {}).get("DNSName", "").rstrip(".")
+if s.get("BackendState") != "Running" or not name:
+    sys.exit("jocal: Tailscale is not connected here; run: tailscale up")
+print(name)' <<<"$json"
+}
+
+share_url() { cat "$SHARE_DIR/url" 2>/dev/null; }
+
+# `jocal share [--<key>]`: the runtime held up, the key gate, `tailscale serve`, and a key for you if there is none.
+share() {
+  parse_local_args "$@"
+  [ ${#ARGS[@]} -eq 0 ] || { echo "jocal: share takes only a model key, like --9b" >&2; exit 2; }
+  local name url
+  name=$(tailnet_name) || exit 1
+  up --hold
+  mkdir -p "$SHARE_DIR"; touch "$SHARE_DIR/keys"; chmod 600 "$SHARE_DIR/keys"
+  # What a client session uses: every model oMLX serves, or the one llama-server serves.
+  local keys=() ids=() i
+  for i in "${!KEYS[@]}"; do
+    if [ "$RUNTIME" = omlx ] || [ "${KEYS[i]}" = "$(cat "$RUNTIME_HOME/model" 2>/dev/null || echo "$KEY")" ]; then
+      keys+=("${KEYS[i]}") ids+=("${IDS[i]}"); fi
+  done
+  python3 - "$SHARE_DIR/info.json" "$CTX" "$MAX_OUT" "$RUNTIME" "${keys[@]}" -- "${ids[@]}" <<'PY'
+import json, os, sys
+path, ctx, out, runtime, rest = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5:]
+keys, ids = rest[:rest.index("--")], rest[rest.index("--") + 1:]
+json.dump({"models": list(map(list, zip(keys, ids))), "ctx": ctx, "max_out": out, "runtime": runtime},
+          open(path + ".tmp", "w"), indent=1)
+os.replace(path + ".tmp", path)
+PY
+  if ! gate_up; then
+    python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' python3 "$here/share.py" \
+      --listen "$SHARE_PORT" --backend "http://127.0.0.1:$PORT" --keys "$SHARE_DIR/keys" --info "$SHARE_DIR/info.json" \
+      --log "$SHARE_DIR/access.log" </dev/null >>"$SHARE_DIR/gate.log" 2>&1 &
+    echo $! >"$SHARE_DIR/pid"
+    for ((i = 0; i < 50; i++)); do gate_up && break; sleep 0.1; done
+    gate_up || { echo "jocal: the key gate did not come up on 127.0.0.1:$SHARE_PORT; see $SHARE_DIR/gate.log" >&2; exit 1; }
+  fi
+  if ! "$TAILSCALE_BIN" serve --bg --https="$SHARE_HTTPS_PORT" "http://127.0.0.1:$SHARE_PORT" >>"$SHARE_DIR/gate.log" 2>&1; then
+    echo "jocal: tailscale serve failed (see $SHARE_DIR/gate.log). On Linux, allow it once with: sudo tailscale set --operator=\$USER" >&2
+    exit 1
+  fi
+  url=https://$name:$SHARE_HTTPS_PORT
+  echo "$url" >"$SHARE_DIR/url"
+  echo "jocal: sharing $(comma_list "${keys[@]}") on $RUNTIME_NAME at $url, to tailnet devices with a key"
+  if [ -s "$SHARE_DIR/keys" ]; then
+    echo "jocal: keys: $(cut -f1 "$SHARE_DIR/keys" | tr '\n' ' ')— add a teammate with: jocal key add <name>"
+  else
+    key_add "$(id -un)"
+  fi
+}
+
+# `jocal unshare`: off the tailnet and the gate stopped. The runtime stays held; `jocal down` stops it.
+unshare() {
+  local pid
+  if [ -e "$SHARE_DIR/url" ]; then
+    "$TAILSCALE_BIN" serve --https="$SHARE_HTTPS_PORT" off >/dev/null 2>&1 || \
+      echo "jocal: warning: tailscale serve --https=$SHARE_HTTPS_PORT off failed; check tailscale serve status" >&2
+  fi
+  if pid=$(cat "$SHARE_DIR/pid" 2>/dev/null); then kill "$pid" 2>/dev/null || true; fi
+  rm -f "$SHARE_DIR/pid" "$SHARE_DIR/url"
+  echo "jocal: no longer shared; the model keeps running here (jocal down stops it)"
+}
+
+# `jocal key add <person> | list | revoke <person>`.
+key() {
+  case ${1:-} in
+    add) [ $# -eq 2 ] || { echo "usage: jocal key add <person>" >&2; exit 2; }; key_add "$2" ;;
+    revoke) [ $# -eq 2 ] || { echo "usage: jocal key revoke <person>" >&2; exit 2; }
+      has_key "$2" || { echo "jocal: no key for '$2'" >&2; exit 2; }
+      awk -F '\t' -v n="$2" '$1 != n' "$SHARE_DIR/keys" >"$SHARE_DIR/keys.tmp"
+      chmod 600 "$SHARE_DIR/keys.tmp"; mv -f "$SHARE_DIR/keys.tmp" "$SHARE_DIR/keys"
+      echo "jocal: revoked $2's key; their next request is refused" ;;
+    list) if [ -s "$SHARE_DIR/keys" ]; then
+        awk -F '\t' '{print $1 "\tsince " $3}' "$SHARE_DIR/keys"
+      else echo "no keys (jocal key add <person>)"; fi ;;
+    *) echo "usage: jocal key add <person> | list | revoke <person>" >&2; exit 2 ;;
+  esac
+}
+
+has_key() { awk -F '\t' -v n="$1" '$1 == n {found = 1} END {exit !found}' "$SHARE_DIR/keys" 2>/dev/null; }
+
+# A new key for person $1: only its hash is stored; the key is printed once, in the line they run to connect.
+key_add() {
+  valid_name "$1" || { echo "jocal: a person's name has only letters, digits, . _ @ and -" >&2; exit 2; }
+  mkdir -p "$SHARE_DIR"; touch "$SHARE_DIR/keys"; chmod 600 "$SHARE_DIR/keys"
+  ! has_key "$1" || { echo "jocal: $1 has a key already; jocal key revoke $1 first" >&2; exit 2; }
+  local secret hash url host
+  secret=jk_$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+  hash=$(printf '%s' "$secret" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  printf '%s\t%s\t%s\n' "$1" "$hash" "$(date +%Y-%m-%d)" >>"$SHARE_DIR/keys"
+  url=$(share_url) || url=
+  if [ -n "$url" ]; then
+    host=${url#https://}; host=${host%%.*}
+    echo "jocal: a key for $1. On their machine (on your tailnet: same tailnet, or share this device with them), run:"
+    echo "  jocal connect $host $url $secret"
+  else
+    echo "jocal: a key for $1 (shown once): $secret"
+    echo "jocal: jocal share prints the URL to connect to"
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -324,6 +639,8 @@ profile() {
   local harness=$1 key=$2; shift 2
   PLAN_ENV=() PLAN_CMD=() PLAN_FILES=() PLAN_NOTES=() PLAN_STDERR_DROP='' PLAN_WARNING='' PLAN_OUTBOUND=''
   "${harness}_profile" "$key" "$(model_id "$key")" "$@"
+  [ -z "$REMOTE" ] || PLAN_NOTES=("remote: $REMOTE at $URL ($REMOTE_RUNTIME, ${CTX} token window), key from $REMOTES_DIR/$REMOTE"
+                                  "${PLAN_NOTES[@]}")
 }
 
 shell_quote() { if [[ $1 =~ ^[A-Za-z0-9_./:=,@%+-]+$ ]]; then printf '%s' "$1"; else printf '%q' "$1"; fi; }
@@ -393,13 +710,14 @@ PY
 # The Claude Code adapter: a session on key $1, model id $2 (oMLX's); $3... are the passthrough args.
 claude_profile() {
   # The settings file is per key: it carries the key's status line, and a session on another key runs alongside.
-  local key=$1 model=$2 dir=$STATE/claude settings=$STATE/claude-settings-$1.json mcp=$STATE/claude-mcp.json; shift 2
+  # A remote session gets its own settings file: it holds the remote's key, and a local one may run alongside.
+  local key=$1 model=$2 dir=$STATE/claude settings=$STATE/claude-settings-${REMOTE:+$REMOTE-}$1.json mcp=$STATE/claude-mcp.json; shift 2
   mkdir -p "$dir"   # Claude Code's own config dir, never the user's: no OAuth login, user MCP, hooks or plugins
   # One list of pins goes both into the process env and into the settings file's env, which outranks a repo's
   # .claude/settings.json, so the base URL, the provider switches, the model and the tokens can't be redirected or
-  # replaced from a repo. Every token variable is blanked: the dummy ANTHROPIC_AUTH_TOKEN is the only credential
-  # that reaches oMLX.
-  local pins=(ANTHROPIC_BASE_URL="$URL" ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_API_KEY=
+  # replaced from a repo. Every token variable is blanked: ANTHROPIC_AUTH_TOKEN is the only credential that reaches
+  # the runtime, a dummy one locally and the person's own key on a remote.
+  local pins=(ANTHROPIC_BASE_URL="$URL" ANTHROPIC_AUTH_TOKEN="${REMOTE_KEY:-local}" ANTHROPIC_API_KEY=
        CLAUDE_CODE_OAUTH_TOKEN= CLAUDE_CODE_USE_BEDROCK= CLAUDE_CODE_USE_VERTEX= CLAUDE_CODE_USE_FOUNDRY=
        ANTHROPIC_MODEL="$model" ANTHROPIC_DEFAULT_OPUS_MODEL="$model" ANTHROPIC_DEFAULT_SONNET_MODEL="$model"
        ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" ANTHROPIC_DEFAULT_FABLE_MODEL="$model" CLAUDE_CODE_SUBAGENT_MODEL="$model"
@@ -412,9 +730,10 @@ claude_profile() {
        CLAUDE_CODE_AUTO_MODE_SERVER=0 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false
        CLAUDE_CODE_ENABLE_AWAY_SUMMARY=0 CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
        CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1 CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1)
-  python3 - "$settings" "$key" "${pins[@]}" <<'PY'
+  python3 - "$settings" "$key${REMOTE:+ @ $REMOTE}" "${pins[@]}" <<'PY'
 import json, os, sys
 settings, key, pins = sys.argv[1], sys.argv[2], sys.argv[3:]
+os.umask(0o077)   # it may hold a remote's key
 # No disableAllHooks: it turns the custom status line off too.
 json.dump({"env": dict(pin.split("=", 1) for pin in pins),
   "permissions": {"defaultMode": "default", "deny": ["WebSearch", "WebFetch", "Agent"]},   # default: auto mode's classifier would run on the local model
@@ -442,20 +761,23 @@ PY
   done
 }
 
-# The Pi adapter: regenerates Pi's agent dir for a session on key $1, model id $2 (oMLX's).
+# The Pi adapter: regenerates Pi's agent dir for a session on key $1, model id $2 (the runtime's).
+# A remote gets its own agent dir (pi@<name>), with its own provider and the person's key, and its own sessions.
 pi_profile() {
-  local model=$2 dir=$STATE/pi
+  local model=$2 dir=$STATE/pi${REMOTE:+@$REMOTE} provider=${REMOTE:-local}
   mkdir -p "$dir"   # only jocal's own files are rewritten, each through a temporary name: Pi keeps its sessions here
-  python3 - "$dir" "$URL" "$CTX" "$MAX_OUT" "${IDS[@]}" <<'PY'
+  python3 - "$dir" "$URL" "$CTX" "$MAX_OUT" "$provider" "${REMOTE_KEY:-local}" "${IDS[@]}" <<'PY'
 import json, os, sys
-d, url, ctx, out, models = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:]
+d, url, ctx, out, provider, key, models = (sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5],
+                                           sys.argv[6], sys.argv[7:])
+os.umask(0o077)   # models.json may hold a remote's key
 def place(name, data):
     json.dump(data, open(f"{d}/{name}.tmp", "w"), indent=1)
     os.replace(f"{d}/{name}.tmp", f"{d}/{name}")
-place("models.json", {"providers": {"local": {"baseUrl": url + "/v1", "api": "openai-completions", "apiKey": "local",
+place("models.json", {"providers": {provider: {"baseUrl": url + "/v1", "api": "openai-completions", "apiKey": key,
   "models": [{"id": m, "reasoning": False, "input": ["text"], "contextWindow": ctx, "maxTokens": out,
               "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}} for m in models]}}})
-place("settings.json", {"enableInstallTelemetry": False, "quietStartup": True, "defaultProvider": "local",
+place("settings.json", {"enableInstallTelemetry": False, "quietStartup": True, "defaultProvider": provider,
   "compaction": {"reserveTokens": out, "keepRecentTokens": 8000}})
 PY
   # Pi 1.3.0 never updates itself; its only update traffic is the version check, which PI_SKIP_VERSION_CHECK stops.
@@ -467,7 +789,7 @@ PY
   mcp_allowlist "$dir/mcp.json" '{"exposure": "direct"}'
   local tools="read,edit,write,bash${PI_EXTRA_TOOLS:+,$PI_EXTRA_TOOLS}${WEB_SEARCH:+,web_search}" name
   for name in ${MCP_ALLOWED[@]+"${MCP_ALLOWED[@]}"}; do tools+=",mcp__${name//-/_}__*"; done
-  PLAN_CMD=("$PI_BIN" --model "local/$model" --no-skills --no-prompt-templates --tools "$tools")
+  PLAN_CMD=("$PI_BIN" --model "$provider/$model" --no-skills --no-prompt-templates --tools "$tools")
   if [ ${#MCP_ALLOWED[@]} -eq 0 ]; then PLAN_CMD+=(--no-mcp); else PLAN_CMD+=(--no-approve); fi
   pi_read_extension "$dir"
   pi_web_search_extension "$dir"
@@ -498,7 +820,7 @@ pi_web_search_extension() {
   PLAN_ENV+=(JOCAL_WEB_SEARCH_URL="$url")
   PLAN_CMD+=(--extension "$1/web_search.ts")
   url=${url#*://}; PLAN_OUTBOUND="web searches (${url%%/*})"
-  PLAN_NOTES+=("web search: $WEB_SEARCH, from $1/web_search.ts; the queries leave this Mac for ${url%%/*}")
+  PLAN_NOTES+=("web search: $WEB_SEARCH, from $1/web_search.ts; the queries leave $HERE_NAME for ${url%%/*}")
 }
 
 # LOCAL.md goes in as Pi's own append file, named on the command line too: Pi lets a trusted repo's
@@ -524,7 +846,8 @@ pi_local_instructions() {
 status() {
   if runtime_up; then
     echo "runtime: up ($URL)"
-    [ ! -e "$OMLX_HOME/held" ] || echo "held: by jocal up; a last session exit leaves it running, jocal down stops it"
+    [ "$RUNTIME" = omlx ] || echo "serving: $(cat "$RUNTIME_HOME/model" 2>/dev/null || echo '?') on $RUNTIME_NAME"
+    [ ! -e "$RUNTIME_HOME/held" ] || echo "held: by jocal up; a last session exit leaves it running, jocal down stops it"
     curl -sf -m 2 --noproxy '*' "$URL/v1/models/status" | python3 -c '
 import json, sys
 loaded = [m["id"] for m in json.load(sys.stdin).get("models", []) if m.get("loaded")]
@@ -534,11 +857,28 @@ print("loaded:", ", ".join(loaded) or "none")' || echo "loaded: unknown (no /v1/
   for pid in $(live_leases); do leases+=("$pid ($(lease_holder "$pid"))"); done
   if [ ${#leases[@]} -eq 0 ]; then echo "leases: none"
   else echo "leases: $(comma_list "${leases[@]}")"; fi
+  if sharing; then
+    echo "sharing: $(share_url) (keys: $(cut -f1 "$SHARE_DIR/keys" | tr '\n' ' ' | sed 's/ $//'); log: $SHARE_DIR/access.log)"
+  fi
+  remotes_status
   model_budget
   binary_pins
   model_pins
   # One line per distinct set of instruction files a harness would load: pi and claude look for different names.
   { project_warning_line "${PI_PROJECT_NAMES[@]}"; project_warning_line "${CLAUDE_PROJECT_NAMES[@]}"; } | awk '!seen[$0]++'
+}
+
+# One line per remote: whether it answers with this machine's key, and what it serves. REMOTE's is the default.
+remotes_status() {
+  local f name info
+  for f in "$REMOTES_DIR"/*; do
+    [ -f "$f" ] || continue
+    name=${f##*/}
+    if info=$(remote_info "$(sed -n 1p "$f")" "$(sed -n 2p "$f")" 2>&1); then
+      info=$( (eval "$info"; echo "up, serves ${KEYS[*]} on $REMOTE_RUNTIME") )
+    else info="unreachable: ${info#jocal: }"; fi
+    echo "remote $name$([ "$name" != "$REMOTE" ] || echo ' (default)'): $(sed -n 1p "$f"): $info"
+  done
 }
 
 comma_list() { printf '%s, ' "$@" | sed 's/, $//'; }
@@ -548,7 +888,8 @@ UPGRADE_CHECK="run the upgrade check before moving a pin ($here/README.md, \"Upg
 # Each binary's `--version` (its first word) against its pin.
 binary_pins() {
   local name bin pin var version ok=()
-  for name in omlx pi claude; do
+  local names=(pi claude); [ "$RUNTIME" != omlx ] || names=(omlx pi claude)
+  for name in "${names[@]}"; do
     case $name in
       omlx) bin=$OMLX_BIN var=PIN_OMLX pin=$PIN_OMLX ;;
       pi) bin=$PI_BIN var=PIN_PI pin=$PIN_PI ;;
@@ -569,6 +910,8 @@ model_pins() {
     rev=$(head -n 1 "$MODELS_DIR/${IDS[i]}/REVISION" 2>/dev/null) || rev=
     if [ -z "$pin" ]; then echo "warning: model $key (${IDS[i]}) has no pin in PIN_MODELS; $UPGRADE_CHECK"
     elif [ -z "$rev" ]; then echo "warning: model $key (${IDS[i]}) has no recorded revision (fetch it with jocal fetch --$key); PIN_MODELS has $key=$pin"
+    elif ! [[ ${pin#*@} =~ ^[0-9a-f]+(:|$) ]]; then
+      rev=${pin#*@}; echo "warning: model $key (${IDS[i]}) is pinned to ${rev%%:*}, not a commit; set the commit in PIN_MODELS once it works"
     elif [ "$rev" != "$pin" ]; then echo "warning: model $key (${IDS[i]}) is $rev, but PIN_MODELS has $key=$pin; $UPGRADE_CHECK"
     else ok+=("$key $rev"); fi
   done
@@ -605,16 +948,19 @@ model_pin() {
   set -f; for entry in $PIN_MODELS; do [ "${entry%%=*}" != "$1" ] || echo "${entry#*=}"; done; set +f
 }
 
-# `jocal fetch [--<key>]`: the model's PIN_MODELS commit into MODELS_DIR/<oMLX id>, with that pin in its REVISION.
+# `jocal fetch [--<key>]`: the model's PIN_MODELS commit into MODELS_DIR/<id>, with that pin in its REVISION.
+# A pin is <hf repo>@<commit>, or <hf repo>@<commit>:<glob> to take only the matching files (one GGUF quant).
 fetch() {
-  parse_args "$@"
+  parse_local_args "$@"
   [ ${#ARGS[@]} -eq 0 ] || { echo "jocal: fetch takes only a model key, like --9b" >&2; exit 2; }
   local model pin dir; model=$(model_id "$KEY") pin=$(model_pin "$KEY") dir=$MODELS_DIR/$model
   [[ $pin == ?*@?* ]] || { echo "jocal: model $KEY has no <hf repo>@<commit> in PIN_MODELS ($CONFIG)" >&2; exit 2; }
+  local repo=${pin%%@*} rev=${pin#*@} include=()
+  if [[ $rev == *:* ]]; then include=(--include "${rev#*:}"); rev=${rev%%:*}; fi
   command -v "$HF_BIN" >/dev/null || {
     echo "jocal: the hf CLI is missing; install it with: uv tool install huggingface_hub" >&2; exit 1; }
-  echo "jocal: fetching ${pin%@*} at ${pin##*@} into $dir" >&2
-  HF_HUB_DISABLE_TELEMETRY=1 "$HF_BIN" download "${pin%@*}" --revision "${pin##*@}" --local-dir "$dir"
+  echo "jocal: fetching $repo at $rev into $dir" >&2
+  HF_HUB_DISABLE_TELEMETRY=1 "$HF_BIN" download "$repo" ${include[@]+"${include[@]}"} --revision "$rev" --local-dir "$dir"
   rm -rf "$dir/.cache"
   echo "$pin" >"$dir/REVISION"
 }
@@ -622,37 +968,57 @@ fetch() {
 # `jocal doctor`: one line per need, `ok:`, `missing:` (a first session can't start; exit 1) or `optional:`, each
 # missing one with the command that installs it. It starts nothing.
 doctor() {
-  local failed=0 found i flag
+  local failed=0 found i flag need=required
   check() {   # check <required|optional> <label> <hint> <found version or empty>
     if [ -n "$4" ]; then echo "ok: $2 $4"
     elif [ "$1" = required ]; then echo "missing: $2: $3"; failed=1
     else echo "optional: $2: $3"; fi
   }
   version() { "$1" --version 2>/dev/null | awk 'NR == 1 {print $1}' || true; }
-  if [ "$(uname -sm)" = "Darwin arm64" ]; then echo "ok: macOS on Apple Silicon"
-  else echo "missing: macOS on Apple Silicon (oMLX needs it)"; failed=1; fi
-  check required oMLX "uv tool install --python 3.13 \"omlx @ https://github.com/jundot/omlx/releases/download/v$PIN_OMLX/omlx-$PIN_OMLX-cp313-cp313-macosx_15_0_universal2.whl\"" "$(version "$OMLX_BIN")"
+  # With a default remote, sessions need no runtime or model here: those checks become optional.
+  if [ -n "$REMOTE" ]; then
+    need=optional
+    if [ -f "$REMOTES_DIR/$REMOTE" ]; then echo "ok: sessions use remote $REMOTE ($(sed -n 1p "$REMOTES_DIR/$REMOTE")); no runtime needed here"
+    else echo "missing: remote $REMOTE (REMOTE in $CONFIG): jocal connect $REMOTE <url> <key>"; failed=1; fi
+  fi
+  if [ "$RUNTIME" = omlx ]; then
+    if [ "$PLATFORM" = "Darwin arm64" ]; then echo "ok: macOS on Apple Silicon"
+    elif [ "$need" = required ]; then echo "missing: macOS on Apple Silicon (oMLX needs it; RUNTIME=auto picks llama-server elsewhere)"; failed=1; fi
+    check "$need" oMLX "uv tool install --python 3.13 \"omlx @ https://github.com/jundot/omlx/releases/download/v$PIN_OMLX/omlx-$PIN_OMLX-cp313-cp313-macosx_15_0_universal2.whl\"" "$(version "$OMLX_BIN")"
+  else
+    check "$need" llama-server "build llama.cpp with your GPU's backend (https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md), or brew install llama.cpp" \
+      "$(command -v "$LLAMA_SERVER_BIN" >/dev/null && echo found)"
+  fi
   check required Pi "npm install -g @earendil-works/pi-coding-agent@$PIN_PI" "$(version "$PI_BIN")"
   for i in "${!KEYS[@]}"; do
-    found=; [ ! -e "$MODELS_DIR/${IDS[i]}/config.json" ] || found="in $MODELS_DIR"
+    found=
+    if [ "$RUNTIME" = omlx ]; then [ ! -e "$MODELS_DIR/${IDS[i]}/config.json" ] || found="in $MODELS_DIR"
+    else ! model_gguf "${IDS[i]}" >/dev/null || found="in $MODELS_DIR"; fi
     flag=; [ "$i" -eq 0 ] || flag=" --${KEYS[i]}"
-    check "$([ "$i" -eq 0 ] && echo required || echo optional)" "model ${KEYS[i]} (${IDS[i]})" "jocal fetch$flag" "$found"
+    check "$([ "$i" -eq 0 ] && echo "$need" || echo optional)" "model ${KEYS[i]} (${IDS[i]})" "jocal fetch$flag" "$found"
   done
   check optional "Claude Code" "npm install -g @anthropic-ai/claude-code (for jocal claude)" "$(version "$CLAUDE_BIN")"
   check optional "hf CLI" "uv tool install huggingface_hub (for jocal fetch)" "$(command -v "$HF_BIN" >/dev/null && echo found)"
   check optional pdftotext "brew install poppler (for PDFs in jocal summarise)" "$(command -v pdftotext >/dev/null && echo found)"
+  check optional Tailscale "https://tailscale.com/download (for jocal share and remotes)" "$(command -v "$TAILSCALE_BIN" >/dev/null && echo found)"
   return "$failed"
 }
 
-cmd=${1:-}; shift || true
+CMD=${1:-}; shift || true
 live_leases >/dev/null
-case $cmd in
-  pi|claude) session "$cmd" "$@" ;;
+case $CMD in
+  pi|claude) session "$CMD" "$@" ;;
   summarise) summarise "$@" ;;
-  up) up --hold ;;
+  up) parse_local_args "$@"; [ ${#ARGS[@]} -eq 0 ] || { echo "jocal: up takes only a model key, like --9b" >&2; exit 2; }
+      up --hold ;;
   down) down "$@" ;;
+  share) share "$@" ;;
+  unshare) unshare ;;
+  key) key "$@" ;;
+  connect) connect "$@" ;;
+  disconnect) disconnect "$@" ;;
   status) status ;;
   doctor) doctor ;;
   fetch) fetch "$@" ;;
-  *) sed -n 2,10p "$0"; exit 2 ;;
+  *) sed -n 2,11p "$0"; exit 2 ;;
 esac

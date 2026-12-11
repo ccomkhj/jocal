@@ -13,10 +13,13 @@ answer) to PATH, each chunk's as it comes, so they survive a failed call. Talks 
 import argparse
 import http.client
 import json
+import os
 import subprocess
 import sys
 import urllib.error
 import urllib.request
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # loopback or a tailnet name: never via a proxy
 
 CHUNK_TOKENS = 5000
 CHARS_PER_TOKEN = 4
@@ -66,9 +69,10 @@ def ask(args, prompt, max_tokens):
     body = json.dumps({"model": args.model, "max_tokens": max_tokens, "temperature": 0.3,
                        "messages": [{"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request(args.url + "/v1/messages", body, {"Content-Type": "application/json",
-                                 "x-api-key": "local", "anthropic-version": "2023-06-01"})
+                                 "x-api-key": os.environ.get("JOCAL_API_KEY") or "local",   # a remote's key
+                                 "anthropic-version": "2023-06-01"})
     try:
-        with urllib.request.urlopen(req, timeout=900) as r:
+        with OPENER.open(req, timeout=900) as r:
             reply = json.load(r)
     except urllib.error.HTTPError as e:
         sys.exit(f"jocal: the runtime refused a request ({e.code}): {e.read().decode(errors='replace')[:500]}")
