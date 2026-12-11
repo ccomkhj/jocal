@@ -490,6 +490,15 @@ print(name)' <<<"$json"
 
 share_url() { cat "$SHARE_DIR/url" 2>/dev/null; }
 
+# A share is published from `jocal share` to `jocal unshare` (its url file), whatever has died since. Half up: published,
+# with the key gate down, or with the gate up and the runtime behind it down. Prints which part is down, or fails.
+share_half_up() {
+  [ -e "$SHARE_DIR/url" ] || return 1
+  if ! gate_up; then echo "its key gate is down"
+  elif ! runtime_up; then echo "$RUNTIME_NAME behind its key gate is down"
+  else return 1; fi
+}
+
 # `jocal share [--<key>]`: the runtime held up, the key gate, `tailscale serve`, and a key for you if there is none.
 share() {
   parse_local_args "$@"
@@ -519,6 +528,11 @@ PY
     echo $! >"$SHARE_DIR/pid"
     for ((i = 0; i < 50; i++)); do gate_up && break; sleep 0.1; done
     gate_up || { echo "jocal: the key gate did not come up on 127.0.0.1:$SHARE_PORT; see $SHARE_DIR/gate.log" >&2; exit 1; }
+    # A Mac stays awake for as long as the gate lives: its end (unshare, a crash, a reboot) lets the Mac sleep again.
+    if [[ $PLATFORM == Darwin* ]]; then
+      python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' caffeinate -is -w "$(cat "$SHARE_DIR/pid")" \
+        </dev/null >>"$SHARE_DIR/gate.log" 2>&1 &
+    fi
   fi
   if ! "$TAILSCALE_BIN" serve --bg --https="$SHARE_HTTPS_PORT" "http://127.0.0.1:$SHARE_PORT" >>"$SHARE_DIR/gate.log" 2>&1; then
     echo "jocal: tailscale serve failed (see $SHARE_DIR/gate.log). On Linux, allow it once with: sudo tailscale set --operator=\$USER" >&2
@@ -878,7 +892,10 @@ print("loaded:", ", ".join(loaded) or "none")' || echo "loaded: unknown (no /v1/
   for pid in $(live_leases); do leases+=("$pid ($(lease_holder "$pid"))"); done
   if [ ${#leases[@]} -eq 0 ]; then echo "leases: none"
   else echo "leases: $(comma_list "${leases[@]}")"; fi
-  if sharing; then
+  local down
+  if down=$(share_half_up); then
+    echo "warning: the share at $(share_url) is published, but $down; jocal share brings it back"
+  elif [ -e "$SHARE_DIR/url" ]; then
     echo "sharing: $(share_url) (keys: $(cut -f1 "$SHARE_DIR/keys" | tr '\n' ' ' | sed 's/ $//'); log: $SHARE_DIR/access.log)"
   fi
   remotes_status
@@ -987,7 +1004,8 @@ fetch() {
 }
 
 # `jocal doctor`: one line per need, `ok:`, `missing:` (a first session can't start; exit 1) or `optional:`, each
-# missing one with the command that installs it. It starts nothing.
+# missing one with the command that installs it; a half-up share is `missing:` too, with the command that repairs it.
+# It starts nothing.
 doctor() {
   local failed=0 found i flag need=required
   check() {   # check <required|optional> <label> <hint> <found version or empty>
@@ -1022,6 +1040,9 @@ doctor() {
   check optional "hf CLI" "uv tool install huggingface_hub (for jocal fetch)" "$(command -v "$HF_BIN" >/dev/null && echo found)"
   check optional pdftotext "brew install poppler (for PDFs in jocal summarise)" "$(command -v pdftotext >/dev/null && echo found)"
   check optional Tailscale "https://tailscale.com/download (for jocal share and remotes)" "$(command -v "$TAILSCALE_BIN" >/dev/null && echo found)"
+  local down
+  if down=$(share_half_up); then echo "missing: share at $(share_url): $down; jocal share brings it back"; failed=1
+  elif [ -e "$SHARE_DIR/url" ]; then echo "ok: share at $(share_url)"; fi
   return "$failed"
 }
 

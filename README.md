@@ -79,6 +79,8 @@ jocal pi --remote studio                                        # or set REMOTE=
 
 How it fits together: the runtime still listens on 127.0.0.1 only. `share.py`, a small key gate, listens on 127.0.0.1:`SHARE_PORT`, checks the key and passes only `/v1/…` requests through, and `tailscale serve` publishes the gate at `https://<machine>.<tailnet>.ts.net:SHARE_HTTPS_PORT`. `jocal unshare` takes it off the tailnet and leaves the model running; `jocal down` stops it (and refuses while it's shared, unless `--force`). `jocal connect` refuses plain `http://` outside your tailnet, so prompts never cross a network unencrypted.
 
+A Mac stays awake while it shares (`caffeinate`, held for as long as the key gate runs), so `jocal unshare` or a reboot lets it sleep again. After a reboot or a crash the share is still published on the tailnet with nothing behind it; `jocal status` and `jocal doctor` say so, and `jocal share` brings it back.
+
 ### On a Linux GPU server
 
 Off Apple Silicon, `RUNTIME=auto` picks [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server` instead of oMLX, with GGUF models (`GGUF_MODELS`, `PIN_GGUF_MODELS`, in `~/models/gguf`). Everything else works the same, including local sessions on the server:

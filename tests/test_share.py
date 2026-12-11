@@ -1,6 +1,7 @@
 """`jocal share`, `unshare` and `key`: the runtime served to the tailnet through the key gate, one key per person."""
 
 import json
+import os
 import re
 import socket
 import urllib.error
@@ -201,6 +202,94 @@ class Share(JocalTest):
     def gate_listening(self):
         with socket.socket() as s:
             return s.connect_ex(("127.0.0.1", self.gate)) == 0
+
+    def running(self, pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def test_on_macos_the_mac_stays_awake_while_it_shares_and_nothing_is_left_after_unshare(self):
+        self.share()
+        gate = int((self.state / "share" / "pid").read_text())
+        self.wait_for(lambda: self.calls("caffeinate.calls"), "the Mac to be kept awake")
+        [call] = self.calls("caffeinate.calls")
+        self.assertRegex(call["argv"][0], r"^-\w*s")                # system sleep, not only the display's
+        self.assertEqual(call["argv"][-2:], ["-w", str(gate)])     # for as long as the key gate lives
+        self.assertTrue(self.running(call["pid"]))
+        self.assertEqual(self.jocal("unshare").returncode, 0)
+        self.wait_for(lambda: not self.running(call["pid"]), "the Mac to be let sleep")
+        self.wait_for(lambda: not self.running(gate), "the gate to stop")
+
+    def test_on_linux_share_and_unshare_never_touch_sleep(self):
+        self.write_conf(f"SHARE_PORT={self.gate} SHARE_HTTPS_PORT=8443\nRUNTIME=omlx")
+        self.share(JOCAL_UNAME="Linux x86_64")
+        self.assertEqual(self.jocal("unshare", JOCAL_UNAME="Linux x86_64").returncode, 0)
+        self.assertEqual(self.calls("caffeinate.calls"), [])
+
+    def kill_gate(self):
+        gate = int((self.state / "share" / "pid").read_text())
+        os.kill(gate, 9)
+        self.wait_for(lambda: not self.gate_listening(), "the gate to die")
+
+    def kill_runtime(self):
+        os.kill(self.omlx_pid(), 9)
+        self.wait_for(lambda: not self.runtime_answers(), "the runtime to die")
+
+    def test_status_says_when_the_share_is_published_but_its_key_gate_is_down_and_names_the_fix(self):
+        self.share()
+        self.kill_gate()   # as after a crash or a reboot: the tailnet URL stays published
+        out = self.jocal("status").stdout
+        self.assertIn("warning: the share at https://box.tail1234.ts.net:8443 is published, but its key gate is down;"
+                      " jocal share brings it back", out)
+        self.assertNotIn("sharing:", out)
+
+    def test_status_says_when_the_key_gate_is_up_but_the_runtime_behind_it_is_down_and_names_the_fix(self):
+        self.share()
+        self.kill_runtime()
+        out = self.jocal("status").stdout
+        self.assertIn("warning: the share at https://box.tail1234.ts.net:8443 is published, but oMLX behind its key gate"
+                      " is down; jocal share brings it back", out)
+
+    def test_status_says_nothing_of_a_share_after_unshare(self):
+        self.share()
+        self.jocal("unshare")
+        out = self.jocal("status").stdout
+        self.assertNotIn("share", out)
+
+    def test_doctor_reports_a_half_up_share_and_fails(self):
+        models = self.tmp / "models"
+        (models / "Qwen3.5-4B-MLX-4bit").mkdir(parents=True)
+        (models / "Qwen3.5-4B-MLX-4bit" / "config.json").write_text("{}")
+        self.write_conf(f"SHARE_PORT={self.gate} SHARE_HTTPS_PORT=8443\nMODELS_DIR={models}")
+        self.share()
+        r = self.jocal("doctor")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("ok: share at https://box.tail1234.ts.net:8443", r.stdout)
+        self.kill_runtime()
+        r = self.jocal("doctor")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("missing: share at https://box.tail1234.ts.net:8443: oMLX behind its key gate is down;"
+                      " jocal share brings it back", r.stdout)
+        self.kill_gate()
+        r = self.jocal("doctor")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("missing: share at https://box.tail1234.ts.net:8443: its key gate is down;"
+                      " jocal share brings it back", r.stdout)
+
+    def test_share_on_a_half_up_share_brings_it_fully_up(self):
+        key = self.key_from(self.share().stdout)
+        self.kill_gate()
+        self.share()
+        self.assertEqual(self.request("/v1/models", key)[0], 200)
+        self.wait_for(lambda: len(self.calls("caffeinate.calls")) == 2, "the Mac to be kept awake again")
+        gate = int((self.state / "share" / "pid").read_text())
+        self.assertEqual(self.calls("caffeinate.calls")[-1]["argv"][-1], str(gate))
+        self.kill_runtime()
+        self.share()
+        self.assertEqual(self.request("/v1/models", key)[0], 200)
+        self.assertIn("sharing: https://box.tail1234.ts.net:8443", self.jocal("status").stdout)
 
     def test_without_tailscale_running_nothing_starts(self):
         r = self.jocal("share", FAKE_TS_DOWN="1")
