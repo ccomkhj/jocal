@@ -5,8 +5,10 @@
 #   jocal summarise [--<model key>] [--remote <name>] <file> "<question>"   answer from a document of any length
 #   jocal up [--<model key>] | down [--force]       start the runtime and hold it up until `down` / stop it
 #   jocal share [--<model key>] | unshare           serve the model to your tailnet, one key per person / stop
-#   jocal key add <person> | list | revoke <person> the people who may use this machine's shared model
-#   jocal connect <name> <url> <key> | disconnect <name>   use a model another machine shares (`--remote <name>`)
+#   jocal key add <person> | rotate <person> | list | revoke <person>   who may use this machine's share; add and
+#                                                   rotate print the person's invite
+#   jocal connect <name> | disconnect <name>        use another machine's share; connect asks for the invite
+#                                                   (or reads it piped in), then `--remote <name>`
 #   jocal status | doctor | fetch [--<model key>]   what runs and what's missing / download a model at its pin
 # Plain `pi` and `claude` stay on the cloud model.
 set -euo pipefail
@@ -127,9 +129,9 @@ valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]]; }
 # shell assignments for KEYS, IDS, CTX, MAX_OUT and REMOTE_RUNTIME. On failure it prints one line on stderr,
 # `jocal: <url>: <what failed>; <who acts>: <command>`, the same at connect, session start, status and doctor.
 remote_info() {
-  python3 - "$1" "$2" <<'PY'
-import json, re, shlex, sys, urllib.error, urllib.request
-url, key = sys.argv[1], sys.argv[2]
+  JOCAL_KEY=$2 python3 - "$1" <<'PY'
+import json, os, re, shlex, sys, urllib.error, urllib.request
+url, key = sys.argv[1], os.environ.pop("JOCAL_KEY")   # the environment, not an argument: the key stays out of ps
 OWNER_SHARES = "the remote's owner: run jocal share"
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # a tailnet name is never behind a proxy
 
@@ -210,12 +212,20 @@ if not inside:
 PY
 }
 
-# `jocal connect <name> <url> <key>`: checks the key against the remote, then saves it as remote <name>.
+# `jocal connect <name>`: reads the invite (piped in, or pasted at a prompt that doesn't echo it), checks the key
+# against the remote, then saves it as remote <name>. The key is never an argument, here or to anything it runs.
 connect() {
-  [ $# -eq 3 ] || { echo "usage: jocal connect <name> <url> <key>   (the line \`jocal share\` or \`jocal key add\` printed)" >&2; exit 2; }
-  local name=$1 url=${2%/} key=$3 info
+  [ $# -eq 1 ] || { echo "usage: jocal connect <name>   then paste the invite \`jocal share\` or \`jocal key add\` printed (or pipe it in)" >&2; exit 2; }
+  local name=$1 invite url key info
   valid_name "$name" || { echo "jocal: a remote name has only letters, digits, . _ @ and -" >&2; exit 2; }
-  [[ $key =~ ^[A-Za-z0-9_-]+$ ]] || { echo "jocal: that key has characters a jocal key never has" >&2; exit 2; }
+  if [ -t 0 ]; then
+    # Echo goes off before the prompt shows, so nothing pasted at once can echo; it comes back however this ends.
+    trap 'stty echo 2>/dev/null' EXIT; stty -echo
+    printf "jocal: paste the invite for %s (it won't show): " "$name" >&2
+    read -r invite || true; stty echo; echo >&2
+  else read -r invite || true; fi
+  { IFS= read -r url && IFS= read -r key; } < <(printf '%s\n' "$invite" | parse_invite) ||
+    { echo "jocal: that is not an invite; paste the whole jocal-invite-… line its owner sent" >&2; exit 2; }
   check_remote_url "$url" || exit 2
   info=$(remote_info "$url" "$key") || exit 1
   eval "$info"
@@ -226,6 +236,23 @@ connect() {
   else echo "jocal: run a session there with: jocal pi --remote $name   (or set REMOTE=$name in $CONFIG)"; fi
 }
 
+# The invite on stdin (print_invite's form) as two lines, its URL and key; fails, printing nothing, if it isn't one.
+parse_invite() {
+  python3 -c '
+import base64, binascii, json, re, sys
+invite = sys.stdin.readline().strip()
+m = re.fullmatch(r"jocal-invite-([A-Za-z0-9_-]+)", invite)
+try:
+    assert m
+    data = json.loads(base64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)))
+    url, key = data["url"], data["key"]
+    assert isinstance(url, str) and re.fullmatch(r"[^\s]+", url)
+    assert isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]+", key)
+except (AssertionError, binascii.Error, ValueError, KeyError, TypeError):
+    sys.exit(1)
+print(url.rstrip("/")); print(key)'
+}
+
 disconnect() {
   { [ $# -eq 1 ] && valid_name "$1"; } || { echo "usage: jocal disconnect <name>" >&2; exit 2; }
   [ -f "$REMOTES_DIR/$1" ] || { echo "jocal: no remote named '$1' (known: $(remote_names))" >&2; exit 2; }
@@ -233,7 +260,7 @@ disconnect() {
   # The glob can match another remote's files (box, box-2), so only the files holding this remote's key go.
   local key f; key=$(sed -n 2p "$REMOTES_DIR/$1")
   for f in "$STATE/claude-settings-$1-"*.json "$STATE/pi@$1/models.json"; do
-    [ -f "$f" ] && grep -qF -- "$key" "$f" && rm -f "$f"
+    [ -f "$f" ] && grep -qFf /dev/stdin "$f" <<<"$key" && rm -f "$f"   # the key on stdin, not an argument
   done
   rm -f "$REMOTES_DIR/$1"
   echo "jocal: forgot $1 and its key"
@@ -253,12 +280,20 @@ session() {
   printf '\e[7m %s \e[0m\n' "$banner" >&2   # stderr, so `-p` output on stdout stays clean
   local opts=(--title "JOCAL · $harness · $KEY${REMOTE:+ @ $REMOTE}")
   [ -z "$PLAN_STDERR_DROP" ] || opts+=(--drop-stderr "$PLAN_STDERR_DROP")
-  leased_exec "$harness $KEY" "${opts[@]}" -- env "${PLAN_ENV[@]}" "${PLAN_CMD[@]}" "$@"
+  leased_exec "$harness $KEY" "${opts[@]}" -- plan_exec "$@"
 }
 
+# The plan's command with its environment exported, not passed as `env` arguments: PLAN_ENV may hold a remote's key.
+plan_exec() { export "${PLAN_ENV[@]}"; exec "${PLAN_CMD[@]}" "$@"; }
+
 # The remote's key never reaches the terminal: --explain shows <key from REMOTES_DIR/name> in its place.
+# Done in the shell, so the key is no argument to a sed.
 mask_key() {
-  if [ -n "$REMOTE_KEY" ]; then sed "s|$REMOTE_KEY|<key from $REMOTES_DIR/$REMOTE>|g"; else cat; fi
+  local line mask="<key from $REMOTES_DIR/$REMOTE>"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -z "$REMOTE_KEY" ] || line=${line//"$REMOTE_KEY"/$mask}
+    printf '%s\n' "$line"
+  done
 }
 
 # Map-reduce over a document (summarise.py), under a lease like a session; notes go to $STATE/summaries/.
@@ -272,8 +307,8 @@ summarise() {
   local model notes; model=$(model_id "$KEY")
   notes=$STATE/summaries/$(date +%Y%m%d-%H%M%S)-$$-$(basename "$1").md
   mkdir -p "$STATE/summaries"
-  leased_exec "summarise $KEY" -- env JOCAL_API_KEY="$REMOTE_KEY" \
-    python3 "$here/summarise.py" "$1" "$2" --url "$URL" --model "$model" --notes "$notes" --max-out "$MAX_OUT"
+  export JOCAL_API_KEY=$REMOTE_KEY   # exported, not an `env` argument: it is the remote's key
+  leased_exec "summarise $KEY" -- python3 "$here/summarise.py" "$1" "$2" --url "$URL" --model "$model" --notes "$notes" --max-out "$MAX_OUT"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -564,6 +599,7 @@ PY
   echo "jocal: sharing $(comma_list "${keys[@]}") on $RUNTIME_NAME at $url, to tailnet devices with a key"
   if [ -s "$SHARE_DIR/keys" ]; then
     echo "jocal: keys: $(cut -f1 "$SHARE_DIR/keys" | tr '\n' ' ')— add a teammate with: jocal key add <name>"
+    echo "jocal: a key is shown only once; for a lost one, a fresh invite: jocal key rotate <name>"
   else
     key_add "$(id -un)" yours
   fi
@@ -581,17 +617,18 @@ unshare() {
   echo "jocal: no longer shared; the model keeps running here (jocal down stops it)"
 }
 
-# `jocal key add <person> | list | revoke <person>`.
+# `jocal key add <person> | rotate <person> | list | revoke <person>`.
 key() {
   case ${1:-} in
     add) [ $# -eq 2 ] || { echo "usage: jocal key add <person>" >&2; exit 2; }; key_add "$2" ;;
+    rotate) [ $# -eq 2 ] || { echo "usage: jocal key rotate <person>" >&2; exit 2; }; key_rotate "$2" ;;
     revoke) [ $# -eq 2 ] || { echo "usage: jocal key revoke <person>" >&2; exit 2; }
       has_key "$2" || { echo "jocal: no key for '$2'" >&2; exit 2; }
       awk -F '\t' -v n="$2" '$1 != n' "$SHARE_DIR/keys" >"$SHARE_DIR/keys.tmp"
       chmod 600 "$SHARE_DIR/keys.tmp"; mv -f "$SHARE_DIR/keys.tmp" "$SHARE_DIR/keys"
       echo "jocal: revoked $2's key; their next request is refused" ;;
     list) if [ -s "$SHARE_DIR/keys" ]; then key_usage; else echo "no keys (jocal key add <person>)"; fi ;;
-    *) echo "usage: jocal key add <person> | list | revoke <person>" >&2; exit 2 ;;
+    *) echo "usage: jocal key add <person> | rotate <person> | list | revoke <person>" >&2; exit 2 ;;
   esac
 }
 
@@ -609,29 +646,56 @@ key_usage() {
 
 has_key() { awk -F '\t' -v n="$1" '$1 == n {found = 1} END {exit !found}' "$SHARE_DIR/keys" 2>/dev/null; }
 
-# A new key for person $1: only its hash is stored; the key is printed once, in the line they run to connect.
+# A new key for person $1: only its hash is stored; the key is printed once, inside their invite.
 # With $2 = yours, the key is the share owner's own and is worded as theirs.
 key_add() {
   valid_name "$1" || { echo "jocal: a person's name has only letters, digits, . _ @ and -" >&2; exit 2; }
-  mkdir -p "$SHARE_DIR"; touch "$SHARE_DIR/keys"; chmod 600 "$SHARE_DIR/keys"
-  ! has_key "$1" || { echo "jocal: $1 has a key already; jocal key revoke $1 first" >&2; exit 2; }
-  local secret hash url host
-  secret=jk_$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
-  hash=$(printf '%s' "$secret" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
-  printf '%s\t%s\t%s\n' "$1" "$hash" "$(date +%Y-%m-%d)" >>"$SHARE_DIR/keys"
-  url=$(share_url) || url=
-  if [ -n "$url" ]; then
-    host=${url#https://}; host=${host%%.*}
-    if [ "${2:-}" = yours ]; then
-      echo "jocal: a key for you ($1). On another of your machines on this tailnet, run:"
-    else
-      echo "jocal: a key for $1. On their machine (on your tailnet: same tailnet, or share this device with them), run:"
-    fi
-    echo "  jocal connect $host $url $secret"
+  ! has_key "$1" || { echo "jocal: $1 has a key already; a lost one is replaced with: jocal key rotate $1" >&2; exit 2; }
+  share_url >/dev/null || { echo "jocal: not shared, so there is no URL to invite to; run jocal share first" >&2; exit 2; }
+  local secret
+  secret=$(new_key) || exit 1
+  printf '%s\n' "$secret" | key_line "$1" >>"$SHARE_DIR/keys"
+  print_invite "$1" "$secret" "${2:-}"
+}
+
+# A new key for person $1 in place of their old one, swapped in one rename: never two keys, never none.
+key_rotate() {
+  has_key "$1" || { echo "jocal: no key for '$1'; a new person gets one with: jocal key add $1" >&2; exit 2; }
+  share_url >/dev/null || { echo "jocal: not shared, so there is no URL to invite to; run jocal share first" >&2; exit 2; }
+  local secret line
+  secret=$(new_key) || exit 1
+  line=$(printf '%s\n' "$secret" | key_line "$1")
+  awk -F '\t' -v n="$1" -v line="$line" '$1 == n {print line; next} {print}' "$SHARE_DIR/keys" >"$SHARE_DIR/keys.tmp"
+  chmod 600 "$SHARE_DIR/keys.tmp"; mv -f "$SHARE_DIR/keys.tmp" "$SHARE_DIR/keys"
+  print_invite "$1" "$secret" "$([ "$1" != "$(id -un)" ] || echo yours)"
+  echo "jocal: $1's old key is refused from their next request"
+}
+
+# A fresh key: printed on stdout, never an argument to anything.
+new_key() { python3 -c 'import secrets; print("jk_" + secrets.token_urlsafe(24))'; }
+
+# The keys-file line for person $1 and the key on stdin: name, sha256 and date.
+key_line() {
+  local hash; hash=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.readline().strip().encode()).hexdigest())')
+  printf '%s\t%s\t%s\n' "$1" "$hash" "$(date +%Y-%m-%d)"
+}
+
+# Prints the invite for person $1 holding key $2 (worded as the owner's own with $3 = yours). An invite is
+# `jocal-invite-` and base64url JSON {url, key}: one word that needs no shell quoting; parse_invite reads it.
+print_invite() {
+  local url host invite; url=$(share_url)
+  host=${url#https://}; host=${host%%.*}
+  invite=$(printf '%s\n%s\n' "$url" "$2" | python3 -c '
+import base64, json, sys
+url, key = sys.stdin.read().split("\n")[:2]
+print("jocal-invite-" + base64.urlsafe_b64encode(json.dumps({"url": url, "key": key}).encode()).decode().rstrip("="))')
+  if [ "$3" = yours ]; then
+    echo "jocal: an invite for you ($1), shown once. On another of your machines on this tailnet, run: jocal connect $host"
   else
-    echo "jocal: a key for $([ "${2:-}" = yours ] && echo "you ($1)" || echo "$1") (shown once): $secret"
-    echo "jocal: jocal share prints the URL to connect to"
+    echo "jocal: an invite for $1, shown once. On their machine (on your tailnet: same tailnet, or share this device with them), they run: jocal connect $host"
   fi
+  echo "jocal: and paste it when asked:"
+  echo "  $invite"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -786,9 +850,10 @@ claude_profile() {
        CLAUDE_CODE_AUTO_MODE_SERVER=0 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false
        CLAUDE_CODE_ENABLE_AWAY_SUMMARY=0 CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
        CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1 CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1)
-  python3 - "$settings" "$key${REMOTE:+ @ $REMOTE}" "${pins[@]}" <<'PY'
+  # The pins go in through the environment, one per line: one of them may be a remote's key.
+  JOCAL_PINS=$(printf '%s\n' "${pins[@]}") python3 - "$settings" "$key${REMOTE:+ @ $REMOTE}" <<'PY'
 import json, os, sys
-settings, key, pins = sys.argv[1], sys.argv[2], sys.argv[3:]
+settings, key, pins = sys.argv[1], sys.argv[2], os.environ.pop("JOCAL_PINS").split("\n")
 os.umask(0o077)   # it may hold a remote's key
 # No disableAllHooks: it turns the custom status line off too.
 json.dump({"env": dict(pin.split("=", 1) for pin in pins),
@@ -822,10 +887,11 @@ PY
 pi_profile() {
   local model=$2 dir=$STATE/pi${REMOTE:+@$REMOTE} provider=${REMOTE:-local}
   mkdir -p "$dir"   # only jocal's own files are rewritten, each through a temporary name: Pi keeps its sessions here
-  python3 - "$dir" "$URL" "$CTX" "$MAX_OUT" "$provider" "${REMOTE_KEY:-local}" "${IDS[@]}" <<'PY'
+  JOCAL_KEY=${REMOTE_KEY:-local} python3 - "$dir" "$URL" "$CTX" "$MAX_OUT" "$provider" "${IDS[@]}" <<'PY'
 import json, os, sys
-d, url, ctx, out, provider, key, models = (sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5],
-                                           sys.argv[6], sys.argv[7:])
+d, url, ctx, out, provider, models = (sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5],
+                                      sys.argv[6:])
+key = os.environ.pop("JOCAL_KEY")   # the environment, not an argument: it may be a remote's key
 os.umask(0o077)   # models.json may hold a remote's key
 def place(name, data):
     json.dump(data, open(f"{d}/{name}.tmp", "w"), indent=1)
@@ -1051,7 +1117,7 @@ doctor() {
       if info=$(remote_info "$(sed -n 1p "$REMOTES_DIR/$REMOTE")" "$(sed -n 2p "$REMOTES_DIR/$REMOTE")" 2>&1); then
         echo "ok: sessions use remote $REMOTE ($(sed -n 1p "$REMOTES_DIR/$REMOTE")); no runtime needed here"
       else echo "missing: remote $REMOTE: ${info#jocal: }"; failed=1; fi
-    else echo "missing: remote $REMOTE (REMOTE in $CONFIG): jocal connect $REMOTE <url> <key>"; failed=1; fi
+    else echo "missing: remote $REMOTE (REMOTE in $CONFIG): jocal connect $REMOTE, with the invite its owner sent"; failed=1; fi
   fi
   if [ "$RUNTIME" = omlx ]; then
     if [ "$PLATFORM" = "Darwin arm64" ]; then echo "ok: macOS on Apple Silicon"

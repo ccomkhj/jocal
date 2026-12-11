@@ -2,12 +2,11 @@
 
 import json
 import os
-import re
 import socket
 import urllib.error
 import urllib.request
 
-from harness import JocalTest, free_port
+from harness import JocalTest, free_port, read_invite
 
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -24,7 +23,11 @@ class Share(JocalTest):
         return r
 
     def key_from(self, out):
-        return re.search(r"jocal connect box https://box\.tail1234\.ts\.net:8443 (jk_[A-Za-z0-9_-]+)", out).group(1)
+        """The key in the invite `out` prints, which also names the share's URL and the command to paste it into."""
+        self.assertIn("jocal connect box", out)
+        url, key = read_invite(out)
+        self.assertEqual(url, "https://box.tail1234.ts.net:8443")
+        return key
 
     def request(self, path, key=None, body=None, header="Authorization"):
         headers = {"Content-Type": "application/json"}
@@ -54,11 +57,11 @@ class Share(JocalTest):
         self.assertNotIn(key, keys)
         self.assertEqual(len(keys.splitlines()), 1)
         self.assertEqual(oct((self.state / "share" / "keys").stat().st_mode & 0o777), "0o600")
-        self.assertNotIn("jocal connect", self.share().stdout)   # a second share makes no new key
+        self.assertNotIn("jocal-invite-", self.share().stdout)   # a second share makes no new key
 
     def test_the_key_the_first_share_makes_is_worded_as_yours(self):
         out = self.share().stdout
-        self.assertIn("a key for you", out)
+        self.assertIn("an invite for you", out)
         self.assertNotIn("their", out)
 
     def test_a_request_without_a_key_or_with_a_wrong_one_is_refused(self):
@@ -121,12 +124,49 @@ class Share(JocalTest):
         self.assertEqual(self.request("/v1/models", mine)[0], 200)
         self.assertNotIn("alice", self.jocal("key", "list").stdout)
 
+    def test_rotate_refuses_the_old_key_at_once_and_prints_a_fresh_invite(self):
+        self.share()
+        old = self.key_from(self.jocal("key", "add", "alice").stdout)
+        keys_before = (self.state / "share" / "keys").read_text().splitlines()
+        r = self.jocal("key", "rotate", "alice")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        new = self.key_from(r.stdout)
+        self.assertIn("an invite for alice", r.stdout)
+        self.assertNotEqual(new, old)
+        self.assertEqual(self.request("/v1/models", old)[0], 401)
+        self.assertEqual(self.request("/v1/models", new)[0], 200)
+        keys_after = (self.state / "share" / "keys").read_text().splitlines()
+        self.assertEqual([l.split("\t")[0] for l in keys_after], [l.split("\t")[0] for l in keys_before])
+        self.assertEqual(oct((self.state / "share" / "keys").stat().st_mode & 0o777), "0o600")
+
+    def test_rotating_your_own_key_words_it_as_yours(self):
+        self.share()
+        out = self.jocal("key", "rotate", self.whoami()).stdout
+        self.assertIn("an invite for you", out)
+
+    def test_rotate_for_a_person_with_no_key_is_an_error_and_adds_no_one(self):
+        self.share()
+        r = self.jocal("key", "rotate", "alcie")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no key for 'alcie'", r.stderr)
+        self.assertNotIn("alcie", self.jocal("key", "list").stdout)
+
+    def test_sharing_again_names_rotate_for_a_lost_key(self):
+        self.share()
+        self.assertIn("jocal key rotate <name>", self.share().stdout)
+
+    def test_a_key_cannot_be_added_before_there_is_a_share_to_invite_to(self):
+        r = self.jocal("key", "add", "alice")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("jocal share", r.stderr)
+        self.assertNotIn("alice", self.jocal("key", "list").stdout)
+
     def test_a_name_with_a_key_already_is_refused(self):
         self.share()
         self.jocal("key", "add", "alice")
         r = self.jocal("key", "add", "alice")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("jocal key revoke alice", r.stderr)
+        self.assertIn("jocal key rotate alice", r.stderr)
 
     def test_revoking_matches_the_name_exactly(self):
         self.share()
