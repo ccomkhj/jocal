@@ -73,6 +73,35 @@ class Remote(JocalTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(self.remote_file.exists())
 
+    def test_disconnect_leaves_the_key_nowhere_but_keeps_pi_history_and_everything_else(self):
+        other_key = "jk_other-key_456"
+        keys = self.tmp / "server" / "keys"
+        keys.write_text(keys.read_text() + f"you\t{hashlib.sha256(other_key.encode()).hexdigest()}\t2026-12-11\n")
+        self.connect()
+        self.assertEqual(self.jocal("connect", "other", self.url, other_key).returncode, 0)
+        for remote in ("box", "other"):
+            for harness in ("pi", "claude"):
+                r = self.jocal(harness, "--remote", remote, "-p", "hi")
+                self.assertEqual(r.returncode, 0, r.stderr)
+        for harness in ("pi", "claude"):
+            self.assertEqual(self.jocal(harness, "-p", "hi").returncode, 0)
+        history = self.state / "pi@box" / "sessions" / "s.jsonl"   # Pi's own, as Pi writes it
+        history.parent.mkdir()
+        history.write_text('{"type": "session"}\n')
+        before = self.files_under(self.state, self.config.parent)
+
+        r = self.jocal("disconnect", "box")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        after = self.files_under(self.state, self.config.parent)
+        self.assertEqual([p for p, text in after.items() if KEY in text], [])
+        self.assertEqual(after[history], '{"type": "session"}\n')
+        untouched = {p: t for p, t in before.items() if KEY not in t and "box" not in str(p.relative_to(self.tmp))}
+        self.assertEqual({p: after.get(p) for p in untouched}, untouched)
+        self.assertTrue(any(other_key in t for t in after.values()))
+
+    def files_under(self, *dirs):
+        return {p: p.read_text(errors="replace") for d in dirs for p in sorted(d.rglob("*")) if p.is_file()}
+
     # sessions
 
     def test_a_pi_session_on_a_remote_uses_its_url_key_and_models_and_starts_nothing_here(self):

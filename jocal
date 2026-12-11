@@ -208,6 +208,12 @@ connect() {
 disconnect() {
   { [ $# -eq 1 ] && valid_name "$1"; } || { echo "usage: jocal disconnect <name>" >&2; exit 2; }
   [ -f "$REMOTES_DIR/$1" ] || { echo "jocal: no remote named '$1' (known: $(remote_names))" >&2; exit 2; }
+  # The key is also in the files the sessions on it were given (claude_profile, pi_profile); Pi's sessions stay.
+  # The glob can match another remote's files (box, box-2), so only the files holding this remote's key go.
+  local key f; key=$(sed -n 2p "$REMOTES_DIR/$1")
+  for f in "$STATE/claude-settings-$1-"*.json "$STATE/pi@$1/models.json"; do
+    [ -f "$f" ] && grep -qF -- "$key" "$f" && rm -f "$f"
+  done
   rm -f "$REMOTES_DIR/$1"
   echo "jocal: forgot $1 and its key"
   [ "$REMOTE" != "$1" ] || echo "jocal: warning: REMOTE=$1 is still set in $CONFIG; sessions will fail until you change it" >&2
