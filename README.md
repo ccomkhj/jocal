@@ -45,7 +45,7 @@ jocal disconnect <name>                forget it
 ## What it does
 
 - **Starts and stops the model for you.** oMLX starts when a session needs it and stops when the last session exits (`STOP_RUNTIME=manual` keeps it up). An oMLX started or claimed with `jocal up` is held: sessions leave it running, and only `jocal down` stops it. A 4B and a 9B session share one oMLX.
-- **Keeps the cloud out.** Pi gets its own agent dir (`~/.jocal/pi`), `--no-skills`, `--no-prompt-templates`, no MCP, offline and telemetry off. Claude Code gets its own config dir, a dummy token, a pinned base URL that a repo's `.claude/settings.json` can't override, and no MCP servers.
+- **Keeps the cloud out.** Pi gets its own agent dir (`~/.jocal/pi`), `--no-skills`, `--no-prompt-templates`, no MCP, offline and telemetry off. Claude Code gets its own config dir, none of the `ANTHROPIC_*`, `CLAUDE_*` or `CCR_*` variables jocal was started with (so a credential of an enclosing Claude Code session never reaches the runtime), a dummy token, a pinned base URL that a repo's `.claude/settings.json` can't override, and no MCP servers.
 - **Marks the session.** A banner and the terminal title say `JOCAL`, the model, and "prompts stay on this Mac".
 - **Reads whole files, or refuses.** Pi's `read` is replaced by one that returns a file whole up to a cap sized to the window (~20K tokens at 32K) and refuses a bigger file with the exact `jocal summarise` command, instead of silently truncating.
 - **Searches the web, if you turn it on.** With `WEB_SEARCH=duckduckgo`, Pi gets a `web_search` tool that returns the titles, links and snippets of the top results. The queries go to DuckDuckGo, and the banner says so (`prompts stay on this Mac, except web searches (html.duckduckgo.com)`). It is off by default; `WEB_SEARCH=duckduckgo jocal pi` turns it on for one session.
@@ -89,7 +89,11 @@ git clone https://github.com/ccomkhj/jocal && cd jocal && ./install.sh
 jocal doctor && jocal fetch && jocal share
 ```
 
-llama-server serves one model at a time: `jocal share --9b` (or `jocal up --9b`) picks which, and a session on another model is refused, naming the one that runs. The GGUF pins start on `main`, and `jocal status` says so. Once a model works for you, put its commit in `PIN_GGUF_MODELS`.
+llama-server serves one model at a time: `jocal share --9b` (or `jocal up --9b`) picks which, and a session on another model is refused, naming the one that runs. The GGUF pins are unsloth's Q4_K_M files at fixed commits; `jocal fetch` takes only that file, not the whole repo.
+
+Claude Code sends a system message after the user's first one, which Qwen3.5's chat template refuses ("System message must be at the beginning"). jocal reads the template out of the GGUF file and gives llama-server a copy that renders such a message in place (`~/.jocal/llama-server/templates/`); a template without that refusal is left alone.
+
+Tested on Linux (CPU, llama.cpp built from source) with the real 4B: `jocal fetch`, a local `jocal pi`, and over a share Pi, Claude Code 2.1.302 and 2.1.345 (including a tool call), `jocal summarise` and a live key revocation. `tailscale serve` itself was not exercised there.
 
 ## Config
 

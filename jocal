@@ -226,7 +226,7 @@ session() {
   printf '\e[7m %s \e[0m\n' "$banner" >&2   # stderr, so `-p` output on stdout stays clean
   local opts=(--title "JOCAL · $harness · $KEY${REMOTE:+ @ $REMOTE}")
   [ -z "$PLAN_STDERR_DROP" ] || opts+=(--drop-stderr "$PLAN_STDERR_DROP")
-  leased_exec "$harness $KEY" "${opts[@]}" -- env "${PLAN_ENV[@]}" "${PLAN_CMD[@]}" "$@"
+  leased_exec "$harness $KEY" "${opts[@]}" -- env ${PLAN_UNSET[@]+"${PLAN_UNSET[@]}"} "${PLAN_ENV[@]}" "${PLAN_CMD[@]}" "$@"
 }
 
 # The remote's key never reaches the terminal: --explain shows <key from REMOTES_DIR/name> in its place.
@@ -352,6 +352,8 @@ PY
     cmd=(env LLAMA_OFFLINE=1 "$LLAMA_SERVER_BIN" --model "$gguf" --alias "$id" --host 127.0.0.1 --port "$PORT"
          --ctx-size $(( CTX * SLOTS )) --parallel "$SLOTS" --n-gpu-layers 999 --jinja
          --chat-template-kwargs '{"enable_thinking": false}')
+    local template; template=$(llama_template "$gguf" "$id")
+    [ -z "$template" ] || cmd+=(--chat-template-file "$template")
     echo "$key" >"$RUNTIME_HOME/model"
   fi
   local log=$RUNTIME_HOME/serve.log
@@ -380,6 +382,57 @@ served_key_is() {
   [ "$served" = "$1" ] && return 0
   echo "jocal: llama-server is serving $served ($(model_id "$served" || echo '?')), not $1; use --$served, or jocal down first" >&2
   exit 1
+}
+
+# A chat template for llama-server, when the model's own (in GGUF file $1) refuses a system message after the first
+# turn, as Qwen3.5's does: Claude Code sends one there, which llama-server passes on as is, and the request fails
+# with "System message must be at the beginning". The copy, $RUNTIME_HOME/templates/<id $2>.jinja, renders such a
+# message as a system turn in place instead. Prints its path, or nothing when the template needs no change.
+llama_template() {
+  mkdir -p "$RUNTIME_HOME/templates"
+  python3 - "$1" "$RUNTIME_HOME/templates/$2.jinja" <<'PY'
+import os, struct, sys
+gguf, out = sys.argv[1], sys.argv[2]
+SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+def template():   # the tokenizer.chat_template string from the GGUF header; arrays and other values are skipped
+    with open(gguf, "rb") as f:
+        def u(fmt):
+            return struct.unpack("<" + fmt, f.read(struct.calcsize(fmt)))[0]
+        def string():
+            return f.read(u("Q"))
+        def skip(kind):
+            if kind == 8:
+                f.seek(u("Q"), 1)
+            elif kind == 9:
+                item, n = u("I"), u("Q")
+                if item in SIZES:
+                    f.seek(SIZES[item] * n, 1)
+                else:
+                    for _ in range(n):
+                        skip(item)
+            else:
+                f.seek(SIZES[kind], 1)
+        if f.read(4) != b"GGUF":
+            return None
+        u("I"); u("Q")
+        for _ in range(u("Q")):
+            key, kind = string(), u("I")
+            if key == b"tokenizer.chat_template" and kind == 8:
+                return string().decode()
+            skip(kind)
+    return None
+try:
+    text = template()
+except (OSError, struct.error, KeyError):
+    text = None
+refusal = "{{- raise_exception('System message must be at the beginning.') }}"
+if text and refusal in text and "<|im_start|>" in text:
+    text = text.replace(refusal, "{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}")
+    with open(out + ".tmp", "w") as f:
+        f.write(text)
+    os.replace(out + ".tmp", out)
+    print(out)
+PY
 }
 
 # The model file in folder MODELS_DIR/$1: its one .gguf that isn't a vision projector (mmproj).
@@ -637,7 +690,7 @@ project_warning_line() {
 
 profile() {
   local harness=$1 key=$2; shift 2
-  PLAN_ENV=() PLAN_CMD=() PLAN_FILES=() PLAN_NOTES=() PLAN_STDERR_DROP='' PLAN_WARNING='' PLAN_OUTBOUND=''
+  PLAN_ENV=() PLAN_UNSET=() PLAN_CMD=() PLAN_FILES=() PLAN_NOTES=() PLAN_STDERR_DROP='' PLAN_WARNING='' PLAN_OUTBOUND=''
   "${harness}_profile" "$key" "$(model_id "$key")" "$@"
   [ -z "$REMOTE" ] || PLAN_NOTES=("remote: $REMOTE at $URL ($REMOTE_RUNTIME, ${CTX} token window), key from $REMOTES_DIR/$REMOTE"
                                   "${PLAN_NOTES[@]}")
@@ -744,9 +797,17 @@ json.dump({"env": dict(pin.split("=", 1) for pin in pins),
 os.replace(settings + ".tmp", settings)
 PY
   PLAN_ENV=(CLAUDE_CONFIG_DIR="$dir" "${pins[@]}")
+  # Every ANTHROPIC_*, CLAUDE_* and CCR_* variable jocal was started with is dropped, not only the pinned ones:
+  # started from inside another Claude Code session, the inherited ones make Claude Code send that session's own
+  # credential, not the dummy or remote key, to the runtime, and on a remote to the machine that shares it.
+  local name n=0
+  for name in $(compgen -e); do
+    if [[ $name =~ ^(ANTHROPIC_|CLAUDE_|CCR_) || $name == CLAUDECODE ]]; then PLAN_UNSET+=(-u "$name"); n=$((n + 1)); fi
+  done
   PLAN_FILES=("$settings")
   PLAN_NOTES=("config dir: $dir (Claude Code's own, not ~/.claude)" "read cap: ~$READ_CAP tokens (CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS)"
               "local instructions: not wired into Claude Code yet")
+  [ "$n" -eq 0 ] || PLAN_NOTES+=("inherited env: $n ANTHROPIC_*, CLAUDE_* or CCR_* variables dropped, so only jocal's reach Claude Code")
   [ -z "$WEB_SEARCH" ] || PLAN_NOTES+=("web search: not wired into Claude Code yet (WEB_SEARCH=$WEB_SEARCH is for jocal pi)")
   mcp_allowlist "$mcp"
   # --strict-mcp-config: only the servers in the generated --mcp-config load, never the user's or a repo's .mcp.json.
@@ -848,10 +909,12 @@ status() {
     echo "runtime: up ($URL)"
     [ "$RUNTIME" = omlx ] || echo "serving: $(cat "$RUNTIME_HOME/model" 2>/dev/null || echo '?') on $RUNTIME_NAME"
     [ ! -e "$RUNTIME_HOME/held" ] || echo "held: by jocal up; a last session exit leaves it running, jocal down stops it"
-    curl -sf -m 2 --noproxy '*' "$URL/v1/models/status" | python3 -c '
+    if [ "$RUNTIME" = omlx ]; then   # llama-server has no /v1/models/status: it serves the one model above
+      curl -sf -m 2 --noproxy '*' "$URL/v1/models/status" | python3 -c '
 import json, sys
 loaded = [m["id"] for m in json.load(sys.stdin).get("models", []) if m.get("loaded")]
 print("loaded:", ", ".join(loaded) or "none")' || echo "loaded: unknown (no /v1/models/status)"
+    fi
   else echo "runtime: down ($URL)"; fi
   local pid leases=()
   for pid in $(live_leases); do leases+=("$pid ($(lease_holder "$pid"))"); done

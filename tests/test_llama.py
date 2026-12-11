@@ -1,9 +1,25 @@
 """The llama-server runtime, which RUNTIME=auto picks off Apple Silicon (a Linux GPU box): GGUF models, one served at a
 time, and the same sessions, leases and sharing as with oMLX."""
 
+import struct
 import unittest
 
 from harness import JocalTest
+
+REFUSAL = "{{- raise_exception('System message must be at the beginning.') }}"
+QWEN_LIKE = ("{%- for message in messages %}{%- if message.role == 'system' %}{%- if not loop.first %}"
+             + REFUSAL + "{%- endif %}{%- endif %}{%- endfor %}<|im_start|>assistant\\n")
+
+
+def gguf_bytes(template):
+    """A GGUF header holding a string array (as the tokenizer's tokens are), a u32, then the chat template."""
+    def s(text):
+        b = text.encode()
+        return struct.pack("<Q", len(b)) + b
+    kvs = [s("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, 2) + s("a") + s("bc"),
+           s("general.alignment") + struct.pack("<II", 4, 32),
+           s("tokenizer.chat_template") + struct.pack("<I", 8) + s(template)]
+    return b"GGUF" + struct.pack("<IQQ", 3, 0, len(kvs)) + b"".join(kvs)
 
 LINUX = {"JOCAL_UNAME": "Linux x86_64"}
 
@@ -39,6 +55,21 @@ class Llama(JocalTest):
         self.assertEqual(self.omlx_calls(), [])
         self.assertEqual(self.jocal("down").returncode, 0)
         self.assertFalse(self.runtime_answers())
+
+    def test_a_template_that_refuses_a_later_system_message_is_replaced_by_one_that_renders_it(self):
+        self.gguf().write_bytes(gguf_bytes(QWEN_LIKE))
+        self.assertEqual(self.jocal("up").returncode, 0)
+        argv = self.llama_calls()[0]["argv"]
+        path = argv[argv.index("--chat-template-file") + 1]
+        patched = open(path).read()
+        self.assertNotIn("raise_exception", patched)
+        self.assertIn("{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}", patched)
+        self.assertEqual(patched.replace("{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}", REFUSAL), QWEN_LIKE)
+
+    def test_a_template_without_the_refusal_is_left_to_llama_server(self):
+        self.gguf().write_bytes(gguf_bytes("{{ messages }}"))
+        self.jocal("up")
+        self.assertNotIn("--chat-template-file", self.llama_calls()[0]["argv"])
 
     def test_a_missing_gguf_names_the_fetch_command(self):
         r = self.jocal("pi")
@@ -88,6 +119,7 @@ class Llama(JocalTest):
         return json.loads((self.record / name).read_text())
 
     def test_status_flags_a_pin_on_a_branch(self):
+        self.write_conf(f'GGUF_MODELS_DIR={self.models} PIN_GGUF_MODELS="4b=unsloth/Qwen3.5-4B-GGUF@main:*Q4_K_M.gguf"')
         self.gguf().with_name("REVISION").write_text("unsloth/Qwen3.5-4B-GGUF@main:*Q4_K_M.gguf\n")
         out = self.jocal("status").stdout
         self.assertIn("warning: model 4b (Qwen3.5-4B-GGUF) is pinned to main, not a commit", out)

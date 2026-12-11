@@ -131,6 +131,33 @@ class ClaudeSession(JocalTest):
         self.assertEqual(self.jocal("claude", "-p", "hi", FAKE_CLAUDE_EXIT="4").returncode, 4)
 
 
+class ClaudeInheritedEnv(JocalTest):
+    """Started from inside another Claude Code session, jocal must not pass that session's credentials on."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_conf()
+
+    def test_inherited_anthropic_claude_and_ccr_variables_are_dropped(self):
+        inherited = {"ANTHROPIC_API_KEY": "sk-ant-real", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-real",
+                     "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST": "1", "CLAUDE_SESSION_INGRESS_TOKEN_FILE": "/x",
+                     "CCR_SOMETHING": "1", "CLAUDECODE": "1", "ANTHROPIC_CUSTOM_HEADERS": "x-real: 1"}
+        r = self.jocal("claude", "-p", "hi", **inherited)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = self.claude_run()["env"]
+        for name in ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_SESSION_INGRESS_TOKEN_FILE", "CCR_SOMETHING",
+                     "CLAUDECODE", "ANTHROPIC_CUSTOM_HEADERS"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env["ANTHROPIC_API_KEY"], "")          # pinned blank, as before
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "")
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "local")
+        self.assertNotIn("sk-ant-real", json.dumps(env))
+
+    def test_explain_says_how_many_were_dropped(self):
+        r = self.jocal("claude", "--explain", CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST="1", CCR_X="1")
+        self.assertIn("inherited env: 2 ANTHROPIC_*, CLAUDE_* or CCR_* variables dropped", r.stdout)
+
+
 class ClaudeLifecycle(JocalTest):
     def setUp(self):
         super().setUp()
