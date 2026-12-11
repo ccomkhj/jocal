@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Fake llama-server: appends its argv and LLAMA_OFFLINE to $FAKE_RECORD/llama.calls, then serves the fake runtime's
+HTTP API (omlx_server.py) on --port. With FAKE_LLAMA_FAIL=1 it dies at once."""
+import json, os, sys
+from pathlib import Path
+
+with open(Path(os.environ["FAKE_RECORD"]) / "llama.calls", "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "env": {"LLAMA_OFFLINE": os.environ.get("LLAMA_OFFLINE")}}) + "\n")
+if os.environ.get("FAKE_LLAMA_FAIL") == "1":
+    sys.exit("fake llama-server: failed to load")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import omlx_server
+omlx_server.serve(int(sys.argv[sys.argv.index("--port") + 1]))

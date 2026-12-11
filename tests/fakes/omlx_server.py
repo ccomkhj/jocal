@@ -4,7 +4,9 @@ Each /v1/messages request body is appended to $FAKE_RECORD/messages.jsonl, and t
 "fake reply <n>" for the n-th request, so a test can trace each reply into later requests. With FAKE_LEASES_AT
 set, each recorded body also gets "leases": the files in that directory when the request came in.
 FAKE_MESSAGES_FAIL_AT=<n> answers the n-th request with a 500; FAKE_MESSAGES_DIE_AFTER=<n> exits once it has
-answered the n-th, so the next one finds nothing listening."""
+answered the n-th, so the next one finds nothing listening.
+Each request's credential headers (Authorization, x-api-key) are appended to $FAKE_RECORD/auth.jsonl. A POST to
+/v1/chat/completions answers with three server-sent events and no Content-Length, as a streaming runtime does."""
 import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -13,7 +15,15 @@ from pathlib import Path
 class Handler(BaseHTTPRequestHandler):
     loaded = []
 
+    def record_auth(self):
+        if not os.environ.get("FAKE_RECORD"):
+            return
+        with open(Path(os.environ["FAKE_RECORD"]) / "auth.jsonl", "a") as f:
+            f.write(json.dumps({"path": self.path, "authorization": self.headers.get("Authorization"),
+                                "x-api-key": self.headers.get("x-api-key")}) + "\n")
+
     def do_GET(self):
+        self.record_auth()
         if self.path == "/v1/models":
             body = {"object": "list", "data": []}
         elif self.path == "/v1/models/status":
@@ -24,6 +34,17 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(body)
 
     def do_POST(self):
+        self.record_auth()
+        if self.path == "/v1/chat/completions":
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for i in range(3):
+                self.wfile.write(f"data: {{\"n\": {i}}}\n\n".encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         if self.path != "/v1/messages":
             self.send_error(404)
             return
