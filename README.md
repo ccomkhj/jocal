@@ -50,6 +50,7 @@ jocal disconnect <name>                forget the remote and its key
 - **Marks the session.** A banner and the terminal title say `JOCAL`, the model, and "prompts stay on this Mac".
 - **Reads whole files, or refuses.** Pi's `read` is replaced by one that returns a file whole up to a cap sized to the window (~20K tokens at 32K) and refuses a bigger file with the exact `jocal summarise` command, instead of silently truncating.
 - **Searches the web, if you turn it on.** With `WEB_SEARCH=duckduckgo`, Pi gets a `web_search` tool that returns the titles, links and snippets of the top results. The queries go to DuckDuckGo, and the banner says so (`prompts stay on this Mac, except web searches (html.duckduckgo.com)`). It is off by default; `WEB_SEARCH=duckduckgo jocal pi` turns it on for one session.
+- **Uses the MCP servers you name.** Servers on this Mac go in `MCP_SERVERS`, servers elsewhere in `MCP_REMOTE`, which is empty by default; `MCP_REMOTE=linear jocal pi` adds one for one session. The banner names each host a remote server's calls go to (`except MCP linear (mcp.linear.app)`). It names each stdio server too (`MCP files (stdio, unchecked)`), since a local command can reach the network and jocal can't see whether it does. Sign in to an OAuth server with `/mcp` inside the session; Pi keeps the token in `~/.jocal/pi`.
 - **Small instructions.** The project's instruction files load as usual (`AGENTS.md`/`CLAUDE.md` in Pi, `AGENTS.md` in Claude Code), with a warning in the banner and in `jocal status` when they're over ~1K tokens, since each 1K adds 3–5 s to a cold first reply. Pi also gets one short `~/.config/jocal/LOCAL.md` you own.
 
 Measured on a 16 GB M4 with the 4B and a 32K window: first replies in 4–6 s in Pi, ~28 tok/s, 6.3 GB peak, and 0 outbound connections with the network cut.
@@ -105,7 +106,7 @@ llama-server serves one model at a time: `jocal share --9b` (or `jocal up --9b`)
 The first run writes `~/.config/jocal/jocal.conf` (from [`jocal.conf`](jocal.conf)) and `~/.config/jocal/LOCAL.md`. Both are yours after that and never overwritten. The config holds the models, the window (`CTX`), RAM and disk budgets, version pins, and the allowlists:
 
 - `PI_EXTRA_TOOLS`, `CLAUDE_EXTRA_TOOLS`: tools beyond read, edit, write and bash.
-- `MCP_SERVERS`: names from `MCP_FILE` (Claude Code's `mcpServers` format). Only stdio servers and `localhost` URLs are accepted; anything else stops the session before it starts.
+- `MCP_SERVERS`, `MCP_REMOTE`: names from `MCP_FILE` (Claude Code's `mcpServers` format). `MCP_SERVERS` takes stdio servers and `localhost` URLs, `MCP_REMOTE` takes `https` URLs anywhere else; a server in the wrong list stops the session before it starts. Write a token in `headers` as `${VAR}` rather than its value, so `--explain` doesn't print it.
 - `WEB_SEARCH`: empty (off) or `duckduckgo`, which gives Pi the `web_search` tool. Not wired into Claude Code yet.
 - `RUNTIME`: `auto`, `omlx` or `llama-server`; `SLOTS`: llama-server's concurrent sessions.
 - `SHARE_PORT`, `SHARE_HTTPS_PORT`: where `jocal share` listens and publishes. `REMOTE`: the default remote for sessions.
@@ -122,7 +123,7 @@ sandbox-exec -f netcut.sb jocal pi -p "list the files here"    # works
 sandbox-exec -f netcut.sb curl -sI https://example.com         # fails: the network is cut
 ```
 
-With `WEB_SEARCH` on, `web_search` fails under it too, and tells the model it could not reach the search engine.
+With `WEB_SEARCH` on, `web_search` fails under it too, and tells the model it could not reach the search engine. So does every `MCP_REMOTE` server, and any stdio server that reaches past this Mac: running a session under it is how to check one.
 
 ## Upgrading
 

@@ -20,6 +20,7 @@ env_pi_bin=${PI_BIN:-} env_omlx_bin=${OMLX_BIN:-} env_claude_bin=${CLAUDE_BIN:-}
 env_llama_bin=${LLAMA_SERVER_BIN:-} env_tailscale_bin=${TAILSCALE_BIN:-}
 env_web_search=${WEB_SEARCH-} env_web_search_set=${WEB_SEARCH+1}   # so does WEB_SEARCH, even empty: on or off for one session
 env_remote=${JOCAL_REMOTE-} env_remote_set=${JOCAL_REMOTE+1}       # and JOCAL_REMOTE over REMOTE
+env_mcp_remote=${MCP_REMOTE-} env_mcp_remote_set=${MCP_REMOTE+1}   # and MCP_REMOTE, the same way
 if [ ! -e "$CONFIG" ]; then
   mkdir -p "$(dirname "$CONFIG")" && cp "$here/jocal.conf" "$CONFIG"
   echo "jocal: wrote a starter config to $CONFIG" >&2
@@ -34,6 +35,7 @@ if [ -n "$LOCAL_INSTRUCTIONS" ] && [ ! -e "$LOCAL_INSTRUCTIONS" ]; then
 fi
 [ -z "$env_web_search_set" ] || WEB_SEARCH=$env_web_search
 [ -z "$env_remote_set" ] || REMOTE=$env_remote
+[ -z "$env_mcp_remote_set" ] || MCP_REMOTE=$env_mcp_remote
 URL=http://127.0.0.1:$PORT
 PI_BIN=${env_pi_bin:-${PI_BIN:-pi}}
 OMLX_BIN=${env_omlx_bin:-${OMLX_BIN:-omlx}}
@@ -270,10 +272,11 @@ session() {
   local harness=$1; shift
   parse_args "$@"; set -- ${ARGS[@]+"${ARGS[@]}"}
   profile "$harness" "$KEY" "$@"
-  local model banner where; model=$(model_id "$KEY")
+  local model banner where outbound=''; model=$(model_id "$KEY")
+  [ ${#PLAN_OUTBOUND[@]} -eq 0 ] || outbound=", except $(comma_list "${PLAN_OUTBOUND[@]}")"
   if [ -n "$REMOTE" ]; then where="remote $REMOTE $URL · prompts go to $REMOTE only"
   else where="$RUNTIME_NAME $URL · prompts stay on $HERE_NAME"; fi
-  banner="JOCAL · $harness · $KEY ($model)${REMOTE:+ @ $REMOTE} · $where${PLAN_OUTBOUND:+, except $PLAN_OUTBOUND}${PLAN_WARNING:+ · $PLAN_WARNING}"
+  banner="JOCAL · $harness · $KEY ($model)${REMOTE:+ @ $REMOTE} · $where$outbound${PLAN_WARNING:+ · $PLAN_WARNING}"
   [ -z "$EXPLAIN" ] || { echo "$banner"; echo; explain "$@" | mask_key; return; }
   printf '\e[7m %s \e[0m\n' "$banner" >&2   # stderr, so `-p` output on stdout stays clean
   local opts=(--title "JOCAL · $harness · $KEY${REMOTE:+ @ $REMOTE}")
@@ -763,13 +766,14 @@ project_warning_line() {
 #   PLAN_FILES        the files generated for it           PLAN_NOTES  lines for --explain
 #   PLAN_STDERR_DROP  a grep pattern for its stderr lines to drop, or empty
 #   PLAN_WARNING      the banner's cold-reply warning for the project instructions it loads, or empty
-#   PLAN_OUTBOUND     what the session sends off this Mac, for the banner (`web searches (<host>)`), or empty
+#   PLAN_OUTBOUND     what may leave this Mac, one entry each for the banner: `web searches (<host>)`,
+#                     `MCP <name> (<host>)`, or `MCP <name> (stdio, unchecked)`; none when everything stays
 # Each adapter owns its own instruction discovery; the helpers below it are its implementation.
 # ---------------------------------------------------------------------------------------------------------------
 
 profile() {
   local harness=$1 key=$2; shift 2
-  PLAN_ENV=() PLAN_CMD=() PLAN_FILES=() PLAN_NOTES=() PLAN_STDERR_DROP='' PLAN_WARNING='' PLAN_OUTBOUND=''
+  PLAN_ENV=() PLAN_CMD=() PLAN_FILES=() PLAN_NOTES=() PLAN_STDERR_DROP='' PLAN_WARNING='' PLAN_OUTBOUND=()
   "${harness}_profile" "$key" "$(model_id "$key")" "$@"
   [ -z "$REMOTE" ] || PLAN_NOTES=("remote: $REMOTE at $URL ($REMOTE_RUNTIME, ${CTX} token window), key from $REMOTES_DIR/$REMOTE"
                                   "${PLAN_NOTES[@]}")
@@ -811,46 +815,82 @@ plan_project_instructions() {
   PLAN_WARNING=$(project_warning) || PLAN_WARNING=
 }
 
-# Writes $1, an `mcpServers` file holding only the MCP_SERVERS entries of MCP_FILE, each with the keys of $2 (JSON,
-# e.g. Pi's exposure) added; sets MCP_ALLOWED to their names and adds the servers note to the plan. A name missing
-# from MCP_FILE, or a server that is neither stdio nor a URL on this Mac, ends jocal before anything starts.
+# Writes $1, an `mcpServers` file holding only the MCP_SERVERS and MCP_REMOTE entries of MCP_FILE, each with the keys
+# of $2 (JSON, e.g. Pi's exposure) added; sets MCP_ALLOWED to their names and adds them to the plan's notes and
+# outbound. MCP_SERVERS takes servers on this Mac, a stdio command or a localhost URL; MCP_REMOTE takes https servers
+# anywhere else, each by name, so none joins by accident. A name missing from MCP_FILE, or a server in the wrong
+# list, ends jocal before anything starts.
 mcp_allowlist() {
-  local name; MCP_ALLOWED=()
-  set -f; for name in $MCP_SERVERS; do MCP_ALLOWED+=("$name"); done; set +f
-  python3 - "$1" "${2:-}" "$MCP_FILE" ${MCP_ALLOWED[@]+"${MCP_ALLOWED[@]}"} <<'PY' || exit 2
-import json, os, re, sys
-from urllib.parse import urlsplit
-out, extra, mcp_file, names = sys.argv[1], json.loads(sys.argv[2] or "{}"), sys.argv[3], sys.argv[4:]
-def refuse(why):
-    sys.exit(f"jocal: {why}; no session started")
-servers = {}
-if names:
-    try:
-        known = json.load(open(mcp_file)).get("mcpServers", {})
-    except (OSError, ValueError) as e:
-        refuse(f"MCP_SERVERS names {', '.join(repr(n) for n in names)}, but MCP_FILE={mcp_file} can't be read ({e})")
-for name in names:
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-        refuse(f"MCP server '{name}' in MCP_SERVERS: a name has only letters, digits, _ and -")
-    if not isinstance(known.get(name), dict):
-        refuse(f"MCP server '{name}' in MCP_SERVERS is not in MCP_FILE={mcp_file}")
-    server = known[name]
-    if "url" in server:
-        try:
-            host = urlsplit(server["url"]).hostname
-        except ValueError:
-            host = None
-        if host not in ("127.0.0.1", "localhost", "::1"):
-            refuse(f"MCP server '{name}' is at {server['url']}, not on this Mac (127.0.0.1, localhost or ::1)")
-    elif "command" not in server:
-        refuse(f"MCP server '{name}' in MCP_FILE={mcp_file} is neither stdio (command) nor a URL")
-    servers[name] = server | extra
-json.dump({"mcpServers": servers}, open(out + ".tmp", "w"), indent=1)
-os.replace(out + ".tmp", out)
-PY
+  local name out kind text; MCP_ALLOWED=()
+  set -f; for name in $MCP_SERVERS $MCP_REMOTE; do MCP_ALLOWED+=("$name"); done; set +f
+  out=$(mcp_servers_file "$1" "${2:-}") || exit 2
   PLAN_FILES+=("$1")
   if [ ${#MCP_ALLOWED[@]} -eq 0 ]; then PLAN_NOTES+=("MCP servers: none")
   else PLAN_NOTES+=("MCP servers: $(comma_list "${MCP_ALLOWED[@]}") (from $MCP_FILE)"); fi
+  while IFS=$'\t' read -r kind text; do
+    case $kind in
+      outbound) PLAN_OUTBOUND+=("$text") ;;
+      note) PLAN_NOTES+=("$text") ;;
+    esac
+  done <<<"$out"
+}
+
+# mcp_allowlist's checks and file; prints a tab-separated `outbound` and `note` line for each server that may send
+# off this Mac. A remote server is named by its host. jocal can't see what a stdio server connects to, as it is a
+# program the session starts (often fetched by npx), so each one is named too. A localhost server is a service
+# already running here, like oMLX, and isn't. A function of its own, as a heredoc inside $() trips bash 3.2.
+mcp_servers_file() {
+  python3 - "$1" "$2" "$MCP_FILE" "$MCP_SERVERS" "$MCP_REMOTE" <<'PY'
+import json, os, re, sys
+from urllib.parse import urlsplit
+out, extra, mcp_file = sys.argv[1], json.loads(sys.argv[2] or "{}"), sys.argv[3]
+lists = {"MCP_SERVERS": sys.argv[4].split(), "MCP_REMOTE": sys.argv[5].split()}
+def refuse(why):
+    sys.exit(f"jocal: {why}; no session started")
+servers, known = {}, None
+for lst, names in lists.items():
+    for name in names:
+        where = f"MCP server '{name}' in {lst}"
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            refuse(f"{where}: a name has only letters, digits, _ and -")
+        if name in servers:
+            refuse(f"MCP server '{name}' is named twice in MCP_SERVERS and MCP_REMOTE; name it once")
+        if known is None:
+            try:
+                known = json.load(open(mcp_file)).get("mcpServers", {})
+            except (OSError, ValueError) as e:
+                refuse(f"{where}, but MCP_FILE={mcp_file} can't be read ({e})")
+        server = known.get(name)
+        if not isinstance(server, dict):
+            refuse(f"{where} is not in MCP_FILE={mcp_file}")
+        if "url" in server:
+            try:
+                url = urlsplit(server["url"])
+                host = url.hostname
+            except ValueError:
+                url = host = None
+            on_mac = host in ("127.0.0.1", "localhost", "::1")
+            if lst == "MCP_SERVERS" and not on_mac:
+                refuse(f"{where} is at {server['url']}, not on this Mac (127.0.0.1, localhost or ::1); "
+                       "MCP_REMOTE takes a server off this Mac")
+            if lst == "MCP_REMOTE":
+                if on_mac:
+                    refuse(f"{where} is on this Mac ({server['url']}); MCP_SERVERS takes it")
+                if not host or url.scheme != "https":
+                    refuse(f"{where} is at {server['url']}; a server off this Mac needs an https URL")
+                print(f"outbound\tMCP {name} ({host})")
+                print(f"note\tMCP {name}: the model's calls to its tools leave this Mac for {host} (MCP_REMOTE)")
+        elif "command" in server:
+            if lst == "MCP_REMOTE":
+                refuse(f"{where} is a local command (stdio), not a URL; MCP_SERVERS takes it")
+            print(f"outbound\tMCP {name} (stdio, unchecked)")
+            print(f"note\tMCP {name}: a local command (stdio) that jocal can't see past; netcut.sb shows what it reaches")
+        else:
+            refuse(f"{where} is neither stdio (command) nor a URL in MCP_FILE={mcp_file}")
+        servers[name] = server | extra
+json.dump({"mcpServers": servers}, open(out + ".tmp", "w"), indent=1)
+os.replace(out + ".tmp", out)
+PY
 }
 
 # The Claude Code adapter: a session on key $1, model id $2 (oMLX's); $3... are the passthrough args.
@@ -960,8 +1000,8 @@ pi_read_extension() {
   PLAN_NOTES+=("read cap: ~$READ_CAP tokens ($(( READ_CAP * 4 )) chars), from $1/read.ts; a bigger file is refused and pointed at jocal summarise")
 }
 
-# web_search.ts gives Pi a `web_search` tool when WEB_SEARCH names a search engine: the queries go to it, and are
-# the only thing the session sends off this Mac. An engine jocal doesn't know ends jocal before anything starts.
+# web_search.ts gives Pi a `web_search` tool when WEB_SEARCH names a search engine: the queries go to it, off this
+# Mac, and the banner says so. An engine jocal doesn't know ends jocal before anything starts.
 pi_web_search_extension() {
   local url
   if [ -z "$WEB_SEARCH" ]; then rm -f "$1/web_search.ts"; PLAN_NOTES+=("web search: off (WEB_SEARCH is empty)"); return; fi
@@ -973,7 +1013,7 @@ pi_web_search_extension() {
   place_file "$here/web_search.ts" "$1/web_search.ts"
   PLAN_ENV+=(JOCAL_WEB_SEARCH_URL="$url")
   PLAN_CMD+=(--extension "$1/web_search.ts")
-  url=${url#*://}; PLAN_OUTBOUND="web searches (${url%%/*})"
+  url=${url#*://}; PLAN_OUTBOUND+=("web searches (${url%%/*})")
   PLAN_NOTES+=("web search: $WEB_SEARCH, from $1/web_search.ts; the queries leave $HERE_NAME for ${url%%/*}")
 }
 
