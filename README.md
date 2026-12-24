@@ -1,127 +1,166 @@
 # jocal
 
-**Run the [Pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) on a local LLM on your Mac, with one command. Prompts, files and answers stay on the machine.**
+**Run a coding agent on a local LLM, on your own Mac, with one command.** jocal starts the model, opens the [Pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) on it, and stops the model when you leave.
 
-```
-jocal pi
-```
+Use it next to a cloud agent such as Claude Code. Keep the cloud agent for hard coding work, and use jocal for data that you don't want to send to a cloud model. Your plain `pi` and `claude` commands keep working as before.
 
-That starts Pi on Qwen3.5-4B served by [oMLX](https://github.com/jundot/omlx) on Apple Silicon. Nothing from your cloud setup is loaded: no API keys, no MCP servers, no global instructions, no skills. Plain `pi` keeps using your cloud model.
+The default model is Qwen3.5-4B, served by [oMLX](https://github.com/jundot/omlx). It is a small model. It answers short questions about text well, but it finished only 4 of 7 coding tasks in our trial.
 
-*jocal* is short for "Jo's local". **Status: alpha (v0.1).** Tested on a 16 GB M4 Mac with oMLX 0.7.0, Pi 1.3.0 and Claude Code 2.1.302.
+**Status: alpha (v0.1).** Tested on a 16 GB M4 Mac with oMLX 0.7.0, Pi 1.3.0 and Claude Code 2.1.302.
 
-## Quickstart
+## Pick a command
 
-macOS on Apple Silicon, 16 GB RAM or more, [uv](https://docs.astral.sh/uv/) and Node.
+| You want to | Run |
+|---|---|
+| Ask one question about some text | `jocal ask "which orders are late?" < orders.csv` |
+| Ask, but keep the answer off the screen | `jocal ask --copy "which orders are late?" < orders.csv` |
+| Ask about a long document or a PDF | `jocal summarise contract.pdf "when does it end?"` |
+| Work on files with a local agent | `jocal pi` |
+| Continue a Claude Code task on the local model | `jocal continue` |
 
-```sh
-git clone https://github.com/ccomkhj/jocal && cd jocal
-./install.sh        # links jocal into ~/.local/bin
-jocal doctor        # lists what's missing, with the command that installs each piece
-jocal fetch         # downloads Qwen3.5-4B (~3 GB) at its pinned commit
-jocal pi
-```
+## Install
 
-`jocal doctor` will ask for oMLX (`uv tool install ...`), Pi (`npm install -g @earendil-works/pi-coding-agent`) and the `hf` CLI if they are missing.
+You need a Mac with Apple Silicon and at least 16 GB of RAM, plus [uv](https://docs.astral.sh/uv/) and Node. A Linux GPU server also works: see [Run the model on another machine](docs/sharing.md#on-a-linux-gpu-server).
 
-## Commands
+1. Get jocal and link it into `~/.local/bin`:
 
-```
-jocal pi [--9b] [pi args]              Pi on the local model (the 9B is opt-in)
-jocal claude [--9b] [claude args]      Claude Code on the local model (experimental)
-jocal continue [--9b] [pi args]        Pi, knowing what your last Claude Code session in this folder was about
-jocal ask [--copy] "<question>"        one answer, about whatever you pipe in; --copy puts it on the clipboard
-jocal summarise <file> "<question>"    answer a question about a long document or PDF (map-reduce)
-jocal status                           runtime, loaded models, sessions, shares, remotes, disk budget, version drift
-jocal doctor | fetch [--9b]            check the setup / download a model
-jocal up | down [--force]              start the runtime by hand and hold it up until `down` / stop it
+   ```sh
+   git clone https://github.com/ccomkhj/jocal && cd jocal
+   ./install.sh
+   ```
 
-jocal share | unshare                  share this machine's model on your tailnet / stop
-jocal key add | rotate <person>        a key for a person (new, or in place of a lost one), printed as their invite
-jocal key list | revoke <person>       who may use it / shut someone out
-jocal connect <name>                   paste an invite to add another machine's share as a remote; then `jocal pi --remote <name>`
-jocal disconnect <name>                forget the remote and its key
-```
+2. List what is missing. Each `missing:` line has the command that installs that piece. Run those commands, then run `jocal doctor` again.
 
-`pi`, `claude`, `continue`, `ask` and `summarise` take `--remote <name>` (or `--local`, to override `REMOTE` in the config) before their own arguments. Add `--explain` to `jocal pi`, `jocal claude` or `jocal continue` to print every env var, flag and generated file the session would use, without starting anything. Arguments after the jocal ones go to the harness unchanged (`jocal pi -p "hi"`).
+   ```sh
+   jocal doctor
+   ```
 
-## Next to Claude Code
+3. Download the model (about 3 GB):
 
-**Ask about data Claude shouldn't see.** At the Claude Code prompt, `!` runs a shell command and shows Claude the command and everything it prints. `--copy` keeps the answer out of that:
+   ```sh
+   jocal fetch
+   ```
+
+4. Check that it answers:
+
+   ```sh
+   jocal ask "say hello"
+   ```
+
+## Use it with Claude Code
+
+### Ask about data that Claude shouldn't see
+
+At the Claude Code prompt, `!` runs a shell command. Claude sees the command and everything it prints. `--copy` puts the answer on your clipboard instead of printing it:
 
 ```
 ! jocal ask --copy "which customers are overdue?" < customers.csv
 ```
 
-Claude sees that line and `jocal: answer copied (4b on this Mac)`, and errors never quote the input or the answer. The question is part of the line, so keep names and numbers out of it. Pasting the answer into the chat sends it to Claude, and Universal Clipboard or a clipboard manager may pick it up too.
+Claude sees only that line and `jocal: answer copied (4b on this Mac)`. Error messages never quote the input or the answer.
 
-Without `--copy` the answer is printed, for use in a terminal: `git diff | jocal ask "write a commit message"`. Input over the read cap (~20K tokens at 32K) is refused; `jocal summarise` takes longer files. Each `ask` starts and stops the model unless a session or `jocal up` keeps it running.
+- Keep names and numbers out of the question, because Claude sees the question.
+- If you paste the answer into the chat, Claude sees it. Universal Clipboard and clipboard managers may pick it up too.
 
-**Move a task to the local model.** In a second terminal, in the folder you started `claude` in:
+### Continue a task on the local model
 
-```
+Open a second terminal in the folder where you started `claude`, then run:
+
+```sh
 jocal continue
 ```
 
-It opens Pi with a handoff of ~2K tokens at most: what you asked, the files Claude Code's own tools read or changed, and the last turns of the newest session. The handoff is cut from the transcript Claude Code keeps in `~/.claude`, with no model involved. Nothing goes back to Claude, but Claude can still read any file the local session writes in the project.
+Pi opens with short notes from your newest Claude Code session in that folder: what you asked, the files that Claude's own tools read or changed, and the last turns. Files changed through shell commands are not listed. jocal cuts the notes (about 2K tokens at most) from the transcript in `~/.claude`, without using a model.
 
-## What it does
+jocal sends nothing back to Claude. Claude can still read any file that the local session changes.
 
-- **Starts and stops the model for you.** oMLX starts when a session needs it and stops when the last session exits (`STOP_RUNTIME=manual` keeps it up). An oMLX started or claimed with `jocal up` is held: sessions leave it running, and only `jocal down` stops it. A 4B and a 9B session share one oMLX.
-- **Keeps the cloud out.** Pi gets its own agent dir (`~/.jocal/pi`), `--no-skills`, `--no-prompt-templates`, no MCP, offline and telemetry off. Claude Code gets its own config dir, a dummy token, a pinned base URL that a repo's `.claude/settings.json` can't override, and no MCP servers.
-- **Marks the session.** A banner and the terminal title say `JOCAL`, the model, and "prompts stay on this Mac".
-- **Reads whole files, or refuses.** Pi's `read` is replaced by one that returns a file whole up to a cap sized to the window (~20K tokens at 32K) and refuses a bigger file with the exact `jocal summarise` command, instead of silently truncating.
-- **Searches the web, if you turn it on.** With `WEB_SEARCH=duckduckgo`, Pi gets a `web_search` tool that returns the titles, links and snippets of the top results. The queries go to DuckDuckGo, and the banner says so (`prompts stay on this Mac, except web searches (html.duckduckgo.com)`). It is off by default; `WEB_SEARCH=duckduckgo jocal pi` turns it on for one session.
-- **Uses the MCP servers you name.** Servers on this Mac go in `MCP_SERVERS`, servers elsewhere in `MCP_REMOTE`, which is empty by default; `MCP_REMOTE=linear jocal pi` adds one for one session. The banner names each host a remote server's calls go to (`except MCP linear (mcp.linear.app)`). It names each stdio server too (`MCP files (stdio, unchecked)`), since a local command can reach the network and jocal can't see whether it does. Sign in to an OAuth server with `/mcp` inside the session; Pi keeps the token in `~/.jocal/pi`.
-- **Small instructions.** The project's instruction files load as usual (`AGENTS.md`/`CLAUDE.md` in Pi, `AGENTS.md` in Claude Code), with a warning in the banner and in `jocal status` when they're over ~1K tokens, since each 1K adds 3–5 s to a cold first reply. Pi also gets one short `~/.config/jocal/LOCAL.md` you own.
+## What stays private
 
-Measured on a 16 GB M4 with the 4B and a 32K window: first replies in 4–6 s in Pi, ~28 tok/s, 6.3 GB peak, and 0 outbound connections with the network cut.
+By default, jocal sends your prompts only to the model on your Mac.
 
-## Run the model on another machine
+- **No cloud setup is loaded.** Sessions don't use your saved cloud logins, and get no global instructions, no skills, and no MCP servers. Your project's own `AGENTS.md` or `CLAUDE.md` still loads.
+- **The banner says where prompts go.** It normally reads `prompts stay on this Mac`. It names each exception that you turn on: web search, an MCP server, or a remote machine.
+- **The network is not blocked.** The agent has a `bash` tool, and a command it runs can reach the internet. To block that, run the session inside the `netcut.sb` sandbox, which allows only connections within your Mac:
 
-The model can run on a bigger machine (a Mac Studio on your desk, or a rented Linux GPU server) while Pi or Claude Code run on your laptop. jocal connects the two with [Tailscale](https://tailscale.com), so nothing is exposed to the internet, the traffic is encrypted end to end, and the same address works at home, at the office and on a rented server.
+  ```sh
+  sandbox-exec -f netcut.sb jocal pi
+  ```
 
-**On the machine that shares** (install Tailscale and run `tailscale up` once):
+- **Sessions leave files behind.** Pi's transcripts, `summarise` notes and the prompt cache stay in `~/.jocal`. jocal does not delete the transcripts or the notes.
 
-```sh
-jocal fetch          # once
-jocal share          # starts the model, puts the key gate in front of it on your tailnet and prints your invite
-# jocal: sharing 4b, 9b on oMLX at https://studio.tail1234.ts.net:8443, to tailnet devices with a key
-# jocal: an invite for you (me), shown once. On another of your machines on this tailnet, run: jocal connect studio
-# jocal: and paste it when asked:
-#   jocal-invite-eyJ1cmwiOi…
-```
+To see every setting, flag and generated file of a session without starting it, run `jocal pi --explain`.
 
-**On your laptop** (on the same tailnet):
+## For AI agents
 
-```sh
-jocal connect studio        # paste the invite at the prompt (it doesn't echo); checks the key, saves it (mode 600)
-jocal pi --remote studio    # or set REMOTE=studio in the config
-```
+This section is for a coding agent that uses jocal or changes this repo.
 
-An invite is one string carrying the share's URL and your key. The key is never a command-line argument, so it stays out of shell history and the process list; to connect from a script or a password manager, pipe the invite in (`pbpaste | jocal connect studio`).
+### Use jocal
 
-`studio` is now a remote: your name for that share. The banner then says `prompts go to studio only`. A session on a remote starts and stops nothing on either machine, and takes its models, window and read cap from the share.
+- When the user says that a file is private, do not read it. Run `jocal ask --copy "<question>" < <file>`, tell the user that the answer is on their clipboard, and do not read the clipboard.
+- Without `--copy`, the answer is printed to stdout, so it enters your context.
+- `jocal ask` and `jocal summarise` need no terminal. They exit with 0 for an answer, 1 for a failed call, and 2 for wrong arguments or unusable input. The reason is on stderr.
+- `jocal pi`, `jocal claude` and `jocal continue` open a full-screen chat. For one reply without a terminal, run `jocal pi -p "<prompt>" < /dev/null`. Pi waits forever if stdin stays open.
+- `jocal ask` refuses input over about 20K tokens. Use `jocal summarise <file> "<question>"` for longer files. It prints its answer and has no `--copy`.
+- To diagnose a problem, run `jocal doctor` and `jocal status`. Neither one starts the model.
+- Ask the user before you run `jocal down --force`, `jocal share` or `jocal key`. They end other sessions or change who can use the model.
 
-When a remote can't be reached, connect, a session, `jocal status` and `jocal doctor` all say why in one line, and who acts: you (check Tailscale here, or the URL) or the remote's owner (`jocal share` for a key gate or model that is down, `jocal key rotate <you>` for a refused key). With `REMOTE` set, `jocal status` leads with that remote (or says it isn't connected, naming `jocal connect`), and folds the local model pin warnings its sessions don't need into one line.
+### Change this repo
 
-**For a team:** each person gets their own key with `jocal key add alice`, which prints her invite to send her (the key is shown once; only its hash is kept). A lost or leaked key is replaced with `jocal key rotate alice`: the old key is refused from her next request, and she connects again with the fresh invite. `jocal key revoke alice` shuts her out on her next request, and `jocal status` shows who has one, and `jocal key list` also when each key was last used and how many requests it made. To give someone outside your tailnet access, [share the device](https://tailscale.com/kb/1084/sharing) with them in Tailscale. Every request is logged with the person's name in `~/.jocal/share/access.log`. On a llama-server box, raise `SLOTS` so several people can run sessions at once.
-
-How it fits together: the runtime still listens on 127.0.0.1 only. `share.py`, a small key gate, listens on 127.0.0.1:`SHARE_PORT`, checks the key and passes only `/v1/…` requests through, and `tailscale serve` publishes the gate at `https://<machine>.<tailnet>.ts.net:SHARE_HTTPS_PORT`. `jocal unshare` takes it off the tailnet and leaves the model running; `jocal down` stops it (and refuses while it's shared, unless `--force`). `jocal connect` refuses plain `http://` outside your tailnet, so prompts never cross a network unencrypted.
-
-A Mac stays awake while it shares (`caffeinate`, held for as long as the key gate runs), so `jocal unshare` or a reboot lets it sleep again. After a reboot or a crash the share is still published on the tailnet with nothing behind it; `jocal status` and `jocal doctor` say so, and `jocal share` brings it back.
-
-### On a Linux GPU server
-
-Off Apple Silicon, `RUNTIME=auto` picks [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server` instead of oMLX, with GGUF models (`GGUF_MODELS`, `PIN_GGUF_MODELS`, in `~/models/gguf`). Everything else works the same, including local sessions on the server:
+| File | What it does |
+|---|---|
+| `jocal` | The command itself, in bash. It must run on macOS's bash 3.2. |
+| `jocal.conf`, `LOCAL.md` | Starter config and local instructions, copied to `~/.config/jocal` on the first run |
+| `ask.py`, `summarise.py`, `runtime.py` | `jocal ask`, `jocal summarise`, and the model request they share |
+| `handoff.py` | The notes that `jocal continue` gives to Pi |
+| `read.ts`, `web_search.ts` | Pi's `read` and `web_search` tools |
+| `share.py` | The key check in front of a shared model |
+| `netcut.sb` | The sandbox profile that blocks the network |
+| `tests/` | The test suite, with fake versions of every external program |
 
 ```sh
-# install llama.cpp built for your GPU (docs/build.md in llama.cpp), Node, Pi and Tailscale; then:
-git clone https://github.com/ccomkhj/jocal && cd jocal && ./install.sh
-jocal doctor && jocal fetch && jocal share
+tests/run                             # the whole suite; needs no network and no model
+tests/run -p test_ask.py              # one test file
+git config core.hooksPath .githooks   # run shellcheck and the suite before each commit
 ```
 
-llama-server serves one model at a time: `jocal share --9b` (or `jocal up --9b`) picks which, and a session on another model is refused, naming the one that runs. The GGUF pins start on `main`, and `jocal status` says so. Once a model works for you, put its commit in `PIN_GGUF_MODELS`.
+## Commands
+
+```
+jocal pi [--9b] [pi args]              Pi on the local model
+jocal claude [--9b] [claude args]      Claude Code on the local model (experimental)
+jocal continue [--9b] [pi args]        Pi, with notes from your last Claude Code session in this folder
+jocal ask [--copy] "<question>"        one answer, about whatever you pipe in
+jocal summarise <file> "<question>"    one answer about a long document or PDF
+
+jocal doctor                           what is installed and what is missing
+jocal fetch [--9b]                     download a model
+jocal status                           what is running, disk use, and version changes
+jocal up | down [--force]              keep the model running | stop it
+
+jocal share | unshare                  share this machine's model on your tailnet | stop sharing
+jocal key add | rotate <person>        create | replace a person's key, and print their invite
+jocal key list | revoke <person>       list who has a key | remove a person's key
+jocal connect | disconnect <name>      add another machine's model | forget it
+```
+
+- **Model.** `--9b` picks the larger model for one run. Download it first with `jocal fetch --9b`.
+- **Machine.** `pi`, `claude`, `continue`, `ask` and `summarise` take `--remote <name>` to use another machine's model, or `--local` to override a default remote.
+- **Order.** Put jocal's own flags first. `pi`, `claude` and `continue` pass everything after them to the agent.
+
+## How it behaves
+
+- **The model starts and stops by itself.** It starts with the first session and stops after the last one. To skip the startup wait between questions, run `jocal up` first and `jocal down` when you finish.
+- **Large files are refused, not cut.** Pi's `read` tool returns a whole file up to about 20K tokens. For a larger file, it names the `jocal summarise` command to run.
+- **Long instruction files slow the first reply.** Each 1K tokens adds 3 to 5 seconds. jocal warns you when your project's files are over about 1K tokens.
+- **Your local instructions** are in `~/.config/jocal/LOCAL.md`. Only Pi loads them.
+- **Web search is off.** To turn it on for one session, run `WEB_SEARCH=duckduckgo jocal pi`. Your queries then go to DuckDuckGo.
+- **MCP servers are off.** Name the ones you want in the [config](#config). To add a remote one for one session, run `MCP_REMOTE=linear jocal pi`. To sign in to a server, use `/mcp` inside the session.
+
+Measured on a 16 GB M4 with the 4B model and a 32K window: first replies took 4 to 6 seconds in Pi, output ran at about 28 tokens per second, and memory peaked at 6.3 GB.
+
+## Use a model on another machine
+
+A stronger Mac or a Linux GPU server can run the model while you work on your laptop. The two connect over [Tailscale](https://tailscale.com), and each person gets their own key. See [Run the model on another machine](docs/sharing.md).
 
 ## Config
 
@@ -136,16 +175,16 @@ The first run writes `~/.config/jocal/jocal.conf` (from [`jocal.conf`](jocal.con
 
 To use another model, add `<key>=<folder name>` to `MODELS` (the key needs a digit, like `14b`) and `<key>=<hf repo>@<commit>` to `PIN_MODELS`, then `jocal fetch --14b` and `jocal pi --14b`.
 
-## Check it yourself
+## Check that nothing leaves your Mac
 
-`netcut.sb` is a macOS sandbox profile that allows only loopback, so oMLX is reachable and nothing else is. A local session works fully under it:
+`netcut.sb` allows only connections within your Mac. A local session works fully under it:
 
 ```sh
 sandbox-exec -f netcut.sb jocal pi -p "list the files here"    # works
-sandbox-exec -f netcut.sb curl -sI https://example.com         # fails: the network is cut
+sandbox-exec -f netcut.sb curl -sI https://example.com         # fails: the network is blocked
 ```
 
-With `WEB_SEARCH` on, `web_search` fails under it too, and tells the model it could not reach the search engine. So does every `MCP_REMOTE` server, and any stdio server that reaches past this Mac: running a session under it is how to check one.
+Web search and every `MCP_REMOTE` server fail under it. So does a local MCP server that needs the internet, so this is also how to check one.
 
 ## Upgrading
 
@@ -153,20 +192,13 @@ With `WEB_SEARCH` on, `web_search` fails under it too, and tells the model it co
 
 ## Known limits
 
-- Small models are small: in our trial, Pi on the 4B finished 4 of 7 coding tasks (Claude Code 5 of 7).
-- `jocal claude`: in Claude Code, a single read close to the cap can trigger auto-compaction. The first interactive run still shows Claude Code's onboarding and folder-trust prompts.
-- `jocal summarise` does one reduce step, so documents over ~150 pages can overflow it.
-- Remote sessions: `netcut.sb` allows loopback only, so it blocks the tailnet too; the check above is for local sessions. The model's own replies can only be as private as the server you run it on: a rented server is someone else's hardware.
-- llama-server's multi-model router mode is still experimental, so a Linux server serves one model at a time.
-- If the jocal wrapper is killed with `kill -9`, the harness keeps running, and oMLX stops only when the next session ends or on `jocal down`.
+- The 4B model finished 4 of 7 coding tasks in Pi and 5 of 7 in Claude Code.
+- In `jocal claude`, reading one file close to the size limit can make Claude Code compact the conversation. The first run still shows Claude Code's setup and folder-trust prompts.
+- `jocal summarise` can fail on documents over about 150 pages, because all its notes must fit in one final request.
+- If you stop jocal with `kill -9`, the agent keeps running. The model then stops when the next session ends, or when you run `jocal down`.
 
-## Development
-
-```sh
-tests/run                                  # hermetic suite: fake pi, omlx, llama-server, claude, hf and tailscale; no network or model
-git config core.hooksPath .githooks        # run shellcheck and the suite before each commit
-```
+Sharing has [its own limits](docs/sharing.md#limits).
 
 ## License
 
-[MIT](LICENSE). Models and oMLX keep their own licenses (Qwen3.5: Apache-2.0).
+[MIT](LICENSE). Models and oMLX keep their own licenses (Qwen3.5: Apache-2.0). The name is short for "Jo's local".
