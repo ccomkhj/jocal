@@ -2,6 +2,10 @@
 # jocal: a local model as a per-session backend (README.md).
 #   jocal pi [--<model key>] [--remote <name> | --local] [--explain] [pi args]          Pi on the local model
 #   jocal claude [--<model key>] [--remote <name> | --local] [--explain] [claude args]  Claude Code on the local model
+#   jocal continue [--<model key>] [--remote <name> | --local] [--explain] [pi args]    Pi, knowing what the last Claude
+#                                                   Code session in this folder was about
+#   jocal ask [--copy] [--<model key>] [--remote <name>] "<question>"   one answer, about what is piped in if anything;
+#                                                   --copy puts it on the clipboard and prints none of it
 #   jocal summarise [--<model key>] [--remote <name>] <file> "<question>"   answer from a document of any length
 #   jocal up [--<model key>] | down [--force]       start the runtime and hold it up until `down` / stop it
 #   jocal share [--<model key>] | unshare           share the model on your tailnet, one key per person / stop
@@ -61,6 +65,7 @@ RUNTIME_HOME=$STATE/$RUNTIME   # the runtime's base path: its settings, cache, l
 SHARE_DIR=$STATE/share         # `jocal share`: the key gate's keys, info, pid, url and access log
 REMOTES_DIR=$(dirname "$CONFIG")/remotes   # `jocal connect`: one file per remote, its URL and key (mode 600)
 REMOTE_KEY=''
+CONTINUE=''   # set by `jocal continue`: the Pi session gets a handoff
 
 # The read budget in tokens (chars/4), the same for both harnesses: the window less the answer (MAX_OUT) and 8K for
 # the system prompt, instructions and the turns around the read; ~20K at CTX=32768. A remote's budget comes from it.
@@ -295,6 +300,20 @@ mask_key() {
     [ -z "$REMOTE_KEY" ] || line=${line//"$REMOTE_KEY"/$mask}
     printf '%s\n' "$line"
   done
+}
+
+# One question to the model (ask.py), about stdin when something is piped in, under a lease like a session.
+ask() {
+  local a copy='' args=()
+  for a in "$@"; do if [ "$a" = --copy ]; then copy=1; else args+=("$a"); fi; done
+  parse_args ${args[@]+"${args[@]}"}; set -- ${ARGS[@]+"${ARGS[@]}"}
+  if [ -n "$EXPLAIN" ] || [ $# -ne 1 ] || [ -z "$1" ] || [[ $1 == -* ]]; then   # a mistyped --copy is no question
+    echo 'usage: jocal ask [--copy] [--<model key>] [--remote <name>] "<question>"   (pipe the text it is about, or use < file)' >&2; exit 2
+  fi
+  [ -z "$copy" ] || command -v pbcopy >/dev/null || { echo "jocal: --copy needs macOS's pbcopy" >&2; exit 2; }
+  export JOCAL_API_KEY=$REMOTE_KEY   # as in summarise
+  leased_exec "ask $KEY" -- python3 "$here/ask.py" ${copy:+--copy} --where "$KEY on ${REMOTE:-$HERE_NAME}" \
+    --url "$URL" --model "$(model_id "$KEY")" --max-out "$MAX_OUT" --cap-tokens "$READ_CAP" -- "$1"
 }
 
 # Map-reduce over a document (summarise.py), under a lease like a session; notes go to $STATE/summaries/.
@@ -985,6 +1004,7 @@ PY
   pi_read_extension "$dir"
   pi_web_search_extension "$dir"
   pi_local_instructions "$dir"
+  [ -z "$CONTINUE" ] || pi_handoff "$dir"
   plan_project_instructions "${PI_PROJECT_NAMES[@]}"
 }
 
@@ -1030,6 +1050,17 @@ pi_local_instructions() {
   PLAN_CMD+=(--append-system-prompt "$file")
   PLAN_FILES+=("$file")
   PLAN_NOTES+=("local instructions: $LOCAL_INSTRUCTIONS (~$n tokens)")
+}
+
+# `jocal continue`: the handoff from this folder's last Claude Code session (handoff.py), as a second appended file.
+# No session to continue ends jocal before anything starts.
+pi_handoff() {
+  local file=$1/handoff.md from
+  from=$(python3 "$here/handoff.py" "$PWD" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "$file") || exit 1
+  echo "jocal: continuing $from" >&2
+  PLAN_CMD+=(--append-system-prompt "$file")
+  PLAN_FILES+=("$file")
+  PLAN_NOTES+=("handoff: $from (~$(tokens "$file") tokens)")
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1223,6 +1254,8 @@ CMD=${1:-}; shift || true
 live_leases >/dev/null
 case $CMD in
   pi|claude) session "$CMD" "$@" ;;
+  continue) CONTINUE=1; session pi "$@" ;;
+  ask) ask "$@" ;;
   summarise) summarise "$@" ;;
   up) parse_local_args "$@"; [ ${#ARGS[@]} -eq 0 ] || { echo "jocal: up takes only a model key, like --9b" >&2; exit 2; }
       up --hold ;;

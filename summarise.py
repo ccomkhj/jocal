@@ -11,15 +11,10 @@ answer) to PATH, each chunk's as it comes, so they survive a failed call. Talks 
 """
 
 import argparse
-import http.client
-import json
-import os
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # loopback or a tailnet name: never via a proxy
+import runtime
 
 CHUNK_TOKENS = 5000
 CHARS_PER_TOKEN = 4
@@ -66,19 +61,12 @@ def chunks(text, limit=CHUNK_TOKENS * CHARS_PER_TOKEN):
 
 
 def ask(args, prompt, max_tokens):
-    body = json.dumps({"model": args.model, "max_tokens": max_tokens, "temperature": 0.3,
-                       "messages": [{"role": "user", "content": prompt}]}).encode()
-    req = urllib.request.Request(args.url + "/v1/messages", body, {"Content-Type": "application/json",
-                                 "x-api-key": os.environ.get("JOCAL_API_KEY") or "local",   # a remote's key
-                                 "anthropic-version": "2023-06-01"})
     try:
-        with OPENER.open(req, timeout=900) as r:
-            reply = json.load(r)
-    except urllib.error.HTTPError as e:
-        sys.exit(f"jocal: the runtime refused a request ({e.code}): {e.read().decode(errors='replace')[:500]}")
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:   # refused, reset or timed out
-        sys.exit(f"jocal: can't reach the runtime at {args.url} ({getattr(e, 'reason', e)}); notes so far are in {args.notes}")
-    return "".join(b.get("text", "") for b in reply["content"] if b.get("type") == "text").strip()
+        return runtime.message(args.url, args.model, prompt, max_tokens)[0]
+    except runtime.Refused as e:
+        sys.exit(f"jocal: the runtime refused a request ({e.code}): {e.body[:500]}")
+    except runtime.Unreachable as e:
+        sys.exit(f"jocal: can't reach the runtime at {args.url} ({e}); notes so far are in {args.notes}")
 
 
 def main():

@@ -29,6 +29,8 @@ jocal pi
 ```
 jocal pi [--9b] [pi args]              Pi on the local model (the 9B is opt-in)
 jocal claude [--9b] [claude args]      Claude Code on the local model (experimental)
+jocal continue [--9b] [pi args]        Pi, knowing what your last Claude Code session in this folder was about
+jocal ask [--copy] "<question>"        one answer, about whatever you pipe in; --copy puts it on the clipboard
 jocal summarise <file> "<question>"    answer a question about a long document or PDF (map-reduce)
 jocal status                           runtime, loaded models, sessions, shares, remotes, disk budget, version drift
 jocal doctor | fetch [--9b]            check the setup / download a model
@@ -41,7 +43,27 @@ jocal connect <name>                   paste an invite to add another machine's 
 jocal disconnect <name>                forget the remote and its key
 ```
 
-`pi`, `claude` and `summarise` take `--remote <name>` (or `--local`, to override `REMOTE` in the config) before their own arguments. Add `--explain` to `jocal pi` or `jocal claude` to print every env var, flag and generated file the session would use, without starting anything. Arguments after the jocal ones go to the harness unchanged (`jocal pi -p "hi"`).
+`pi`, `claude`, `continue`, `ask` and `summarise` take `--remote <name>` (or `--local`, to override `REMOTE` in the config) before their own arguments. Add `--explain` to `jocal pi`, `jocal claude` or `jocal continue` to print every env var, flag and generated file the session would use, without starting anything. Arguments after the jocal ones go to the harness unchanged (`jocal pi -p "hi"`).
+
+## Next to Claude Code
+
+**Ask about data Claude shouldn't see.** At the Claude Code prompt, `!` runs a shell command and shows Claude the command and everything it prints. `--copy` keeps the answer out of that:
+
+```
+! jocal ask --copy "which customers are overdue?" < customers.csv
+```
+
+Claude sees that line and `jocal: answer copied (4b on this Mac)`, and errors never quote the input or the answer. The question is part of the line, so keep names and numbers out of it. Pasting the answer into the chat sends it to Claude, and Universal Clipboard or a clipboard manager may pick it up too.
+
+Without `--copy` the answer is printed, for use in a terminal: `git diff | jocal ask "write a commit message"`. Input over the read cap (~20K tokens at 32K) is refused; `jocal summarise` takes longer files. Each `ask` starts and stops the model unless a session or `jocal up` keeps it running.
+
+**Move a task to the local model.** In a second terminal, in the folder you started `claude` in:
+
+```
+jocal continue
+```
+
+It opens Pi with a handoff of ~2K tokens at most: what you asked, the files Claude Code's own tools read or changed, and the last turns of the newest session. The handoff is cut from the transcript Claude Code keeps in `~/.claude`, with no model involved. Nothing goes back to Claude, but Claude can still read any file the local session writes in the project.
 
 ## What it does
 
