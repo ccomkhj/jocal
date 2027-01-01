@@ -119,13 +119,15 @@ def jocal(*args, conf=None, env=None, cwd=None, timeout=900):
 
 def sandbox(cwd):
     """The command prefix that confines an unattended model on macOS: its bash and edit tools can write only to `cwd`,
-    jocal's state and temporary files, and can't read this folder, which holds the answers. Empty elsewhere."""
+    jocal's state and temporary files, never to this repo, and can't read this folder, which holds the answers.
+    Empty elsewhere."""
     if platform.system() != "Darwin" or not shutil.which("sandbox-exec"):
         return []
     writable = [cwd, STATE, tempfile.gettempdir(), "/private/tmp", "/dev"]
     paths = " ".join(f"(subpath {json.dumps(os.path.realpath(p))})" for p in writable)
     return ["sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)"
-            f"(allow file-write* {paths})(deny file-read* (subpath {json.dumps(str(HERE))}))"]
+            f"(allow file-write* {paths})(deny file-write* (subpath {json.dumps(os.path.realpath(HERE.parent))}))"
+            f"(deny file-read* (subpath {json.dumps(os.path.realpath(HERE))}))"]
 
 
 def ask(key, question, cwd, conf=None, env=None):
