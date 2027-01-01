@@ -25,6 +25,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,7 @@ JOCAL = HERE.parent / "jocal"
 CONFIG = Path(os.environ.get("JOCAL_CONFIG", Path.home() / ".config/jocal/jocal.conf"))
 STATE = Path(os.environ.get("JOCAL_STATE", Path.home() / ".jocal"))
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+ASK_TIMEOUT = 300   # seconds for one answer; nobody waits longer
 LIVE_QUESTIONS = [
     "What is the latest released version of the MLX framework, and when was it released? Cite sources.",
     "Summarise the main changes in the most recent Python release, with links.",
@@ -115,6 +117,34 @@ def jocal(*args, conf=None, env=None, cwd=None, timeout=900):
     return r, time.time() - start
 
 
+def sandbox(cwd):
+    """The command prefix that confines an unattended model on macOS: its bash and edit tools can write only to `cwd`,
+    jocal's state and temporary files, and can't read this folder, which holds the answers. Empty elsewhere."""
+    if platform.system() != "Darwin" or not shutil.which("sandbox-exec"):
+        return []
+    writable = [cwd, STATE, tempfile.gettempdir(), "/private/tmp", "/dev"]
+    paths = " ".join(f"(subpath {json.dumps(os.path.realpath(p))})" for p in writable)
+    return ["sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)"
+            f"(allow file-write* {paths})(deny file-read* (subpath {json.dumps(str(HERE))}))"]
+
+
+def ask(key, question, cwd, conf=None, env=None):
+    """`jocal ask` in the sandbox. A run over ASK_TIMEOUT is stopped and counts as failed (return code 124)."""
+    e = os.environ | ({"JOCAL_CONFIG": conf} if conf else {}) | (env or {})
+    jocal("up", f"--{key}", conf=conf)   # outside the sandbox
+    start = time.time()
+    p = subprocess.Popen([*sandbox(cwd), str(JOCAL), "ask", f"--{key}", question], env=e, cwd=cwd, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=ASK_TIMEOUT)
+        code = p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)   # Pi and its tools too
+        out, err = p.communicate()
+        code, err = 124, f"{err}\nbench: stopped after {ASK_TIMEOUT} s"
+    return subprocess.CompletedProcess(p.args, code, out, err), time.time() - start
+
+
 def newest_session(since):
     """Tool calls and failed tool results in the newest Pi session file written since `since`, or None."""
     files = [p for p in (STATE / "pi").rglob("*.jsonl") if p.stat().st_mtime >= since]
@@ -172,6 +202,7 @@ def research(models, runs):
     port = server.server_port
     conf = config_with(f"WEB_SEARCH=duckduckgo\nWEB_SEARCH_URL=http://127.0.0.1:{port}/html/")
     out = []
+    empty = tempfile.mkdtemp(prefix="jocal-bench-research-")   # not the repo: a model can read the answers in research.json
     try:
         for key in models:
             down()
@@ -179,8 +210,8 @@ def research(models, runs):
                 for task in data["tasks"]:
                     Fixtures.log = []
                     since = time.time()
-                    r, secs = jocal("ask", f"--{key}", task["question"], conf=conf,
-                                    env={"JOCAL_WEB_FETCH_ALLOW_LOOPBACK_PORT": str(port)})
+                    r, secs = ask(key, task["question"], empty, conf=conf,
+                                  env={"JOCAL_WEB_FETCH_ALLOW_LOOPBACK_PORT": str(port)})
                     g = grade(task, r.stdout, data, port, Fixtures.log) if r.returncode == 0 else {"success": False, "error": r.stderr[-500:]}
                     session = newest_session(since)
                     if session:
@@ -189,6 +220,7 @@ def research(models, runs):
                     out.append({"model": key, "run": run, "task": task["id"], "seconds": round(secs, 1), "answer": r.stdout[-2000:], **g})
                     print(f"research {key} run {run} {task['id']}: {'ok' if g.get('success') else 'FAIL'} ({secs:.0f} s)", file=sys.stderr)
     finally:
+        shutil.rmtree(empty, ignore_errors=True)
         server.shutdown()
         os.unlink(conf)
         down()
@@ -197,13 +229,14 @@ def research(models, runs):
 
 def live(models):
     conf = config_with("WEB_SEARCH=duckduckgo")
+    empty = tempfile.mkdtemp(prefix="jocal-bench-live-")
     out = []
     try:
         for key in models:
             down()
             for q in LIVE_QUESTIONS:
                 since = time.time()
-                r, secs = jocal("ask", f"--{key}", q, conf=conf)
+                r, secs = ask(key, q, empty, conf=conf)
                 session = newest_session(since) or {}
                 out.append({"model": key, "question": q, "seconds": round(secs, 1), "ok": r.returncode == 0,
                             "answer": r.stdout[-3000:], "links": re.findall(r"https?://[^\s)\]>]+", r.stdout),
@@ -211,6 +244,7 @@ def live(models):
                 print(f"live {key}: {q[:50]}... ({secs:.0f} s)", file=sys.stderr)
                 time.sleep(5)   # DuckDuckGo's bot check trips on bursts
     finally:
+        shutil.rmtree(empty, ignore_errors=True)
         os.unlink(conf)
         down()
     return out
@@ -231,7 +265,7 @@ def coding(models, runs):
                     work = Path(tempfile.mkdtemp(prefix=f"jocal-bench-{t['id']}-"))
                     shutil.copytree(HERE / "coding" / t["id"], work, dirs_exist_ok=True)
                     since = time.time()
-                    r, secs = jocal("ask", f"--{key}", t["prompt"], cwd=work)
+                    r, secs = ask(key, t["prompt"], work)
                     ok = subprocess.run(t["check"], cwd=work, capture_output=True, timeout=60).returncode == 0
                     session = newest_session(since) or {}
                     out.append({"model": key, "run": run, "task": t["id"], "success": ok, "seconds": round(secs, 1),
@@ -306,6 +340,8 @@ def stream(url, model, prompt, max_tokens):
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
             ev = json.loads(line[5:])
+            if ev.get("error"):   # mlx-vlm reports an out-of-memory generation inside a 200 stream
+                raise RuntimeError(ev["error"])
             usage = ev.get("usage") or usage
             delta = (ev.get("choices") or [{}])[0].get("delta", {})
             if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
@@ -428,8 +464,9 @@ def main():
     out = Path(os.environ.get("JOCAL_BENCH_RESULTS", HERE / "results"))
     out.mkdir(parents=True, exist_ok=True)
     stem = out / f"{datetime.date.today()}-{quote(platform.node(), safe='')}-{a.what}"
-    stem.with_suffix(".json").write_text(json.dumps(results, indent=1))
-    stem.with_suffix(".md").write_text(report(results))
+    # Not with_suffix: a Mac's host name ends in .local, and it would cut the name there, dropping `what`.
+    Path(f"{stem}.json").write_text(json.dumps(results, indent=1))
+    Path(f"{stem}.md").write_text(report(results))
     print(report(results))
     print(f"bench: wrote {stem}.json and .md", file=sys.stderr)
 

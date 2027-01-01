@@ -41,6 +41,12 @@ class Llama(JocalTest):
     def llama_calls(self):
         return self.calls("llama.calls")
 
+    def test_a_model_in_think_models_thinks(self):
+        self.gguf()
+        self.write_conf(f"GGUF_MODELS_DIR={self.models} THINK_MODELS=4b")
+        self.jocal("up")
+        self.assertEqual(self.llama_calls()[0]["argv"][-1], '{"enable_thinking": true}')
+
     def test_up_serves_the_default_gguf_on_loopback_with_a_window_per_slot_and_thinking_off(self):
         model = self.gguf()
         r = self.jocal("up")

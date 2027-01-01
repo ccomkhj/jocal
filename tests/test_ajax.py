@@ -4,9 +4,11 @@ no mlx, run under plain Python. Its per-model window, answer budget and thinking
 
 import hashlib
 import json
+import os
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -36,7 +38,8 @@ class AjaxTest(JocalTest):
         self.write_conf()
 
     def write_conf(self, extra=""):
-        super().write_conf(f"MODELS_DIR={self.mlx} MLX_VLM_MODELS_DIR={self.vlm} MLX_VLM_PYTHON={FAKES}/mlx-vlm-python\n{extra}")
+        super().write_conf(f"MODELS_DIR={self.mlx} MLX_VLM_MODELS_DIR={self.vlm} MLX_VLM_PYTHON={FAKES}/mlx-vlm-python "
+                           f"CTX_MODELS=ajax9b=16384 MAX_OUT_MODELS=ajax9b=2048\n{extra}")
 
     def install_ajax(self, adapter=True):
         d = self.vlm / AJAX
@@ -57,6 +60,65 @@ class AjaxTest(JocalTest):
 
     def pi_models(self):
         return json.loads(self.pi_run()["files"]["models.json"])["providers"]["local"]["models"]
+
+
+class Patches(unittest.TestCase):
+    """main's patches against a stub mlx-vlm laid out like 0.8.6, whose server package exports the FastAPI object as
+    `app`, the name of the submodule that holds the patched functions."""
+    STUB = {
+        "mlx/__init__.py": "",
+        "mlx/core.py": "def set_memory_limit(n): pass",
+        "mlx/utils.py": "def tree_flatten(t): return []",
+        "fastapi.py": "class HTTPException(Exception):\n  def __init__(self, status_code, detail): self.status_code = status_code",
+        "mlx_vlm/__init__.py": "",
+        "mlx_vlm/utils.py": "def apply_lora_layers(m, p): return m",
+        "mlx_vlm/tools/__init__.py": "",
+        "mlx_vlm/tools/parsers/__init__.py": "",
+        "mlx_vlm/tools/parsers/qwen3_coder.py": "import ast\ndef _convert_param_value(v, n, c): return ast.literal_eval(v)",
+        "mlx_vlm/server/app.py": "app = object()\ndef discover_models(*a): return ['other']\n"
+                                 "def _get_cached_model(*a, **k): return a, k",
+        "mlx_vlm/server/request_normalization.py": "def _build_gen_args(request): return request",
+        "mlx_vlm/server/__init__.py": """
+import os, sys
+from .app import app
+from . import request_normalization as rn
+class Request:
+    def __init__(self, **k): self.seed = 0; self.temperature = 0.0; self.top_p = 1.0; self.__dict__.update(k); self.model_fields_set = set(k)
+def main():
+    mod = sys.modules["mlx_vlm.server.app"]
+    (model, adapter), _ = mod._get_cached_model("Ajax", "someone-elses-adapter")
+    assert model.endswith("/model") and adapter.endswith("/model/adapter"), (model, adapter)
+    try: mod._get_cached_model("other")
+    except Exception as e: assert e.status_code == 404
+    else: raise AssertionError("served another model")
+    assert mod.discover_models() == []
+    assert rn._build_gen_args(Request(seed=7)).seed == 7
+    assert len({rn._build_gen_args(Request()).seed for _ in range(5)}) > 1
+    plain, sent = rn._build_gen_args(Request()), rn._build_gen_args(Request(temperature=0.0))
+    assert (plain.temperature, plain.top_p, sent.temperature) == (1.0, 0.95, 0.0)
+    assert os.environ["PREFILL_STEP_SIZE"] == "512"
+    from mlx_vlm.tools.parsers import qwen3_coder
+    assert [qwen3_coder._convert_param_value(v, "edits", {}) for v in ("[1]", "[{bad")] == [[1], "[{bad"]
+    print("patched")
+""",
+    }
+
+    def test_they_land_on_the_servers_own_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            for name, text in self.STUB.items():
+                (tmp / "lib" / name).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / "lib" / name).write_text(text)
+            adapter = tmp / "model" / "adapter"
+            adapter.mkdir(parents=True)
+            (tmp / "model" / "config.json").write_text("{}")
+            (adapter / "adapter_config.json").write_text(json.dumps(ADAPTER_CONFIG))
+            safetensors(adapter / "adapters.safetensors", ADAPTER_TENSORS)
+            r = subprocess.run([sys.executable, str(REPO / "mlx_vlm_serve.py"), "--model-path", str(tmp / "model"),
+                                "--adapter-path", str(adapter), "--served-id", "Ajax", "--port", "1", "--max-kv-size", "1",
+                                "--max-tokens", "1", "--memory-limit-gb", "1"],
+                               env=os.environ | {"PYTHONPATH": str(tmp / "lib")}, capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout), (0, "patched\n"), r.stderr)
 
 
 class Runtime(AjaxTest):
@@ -299,8 +361,9 @@ class Fetch(AjaxTest):
         r = self.jocal("fetch", "--ajax9b", FAKE_HF_FILES=self.files())
         self.assertEqual(r.returncode, 0, r.stderr)
         d = self.vlm / AJAX
-        self.assertEqual(self.calls_hf()["argv"], ["download", "org/Ajax", "--include", "*.json", "model.safetensors",
-                                                   "ajax-adapter/*", "SHA256SUMS", "--revision", "c1", "--local-dir", str(d)])
+        self.assertEqual(self.calls_hf()["argv"], ["download", "org/Ajax", "--include", "*.json", "--include",
+                                                   "model.safetensors", "--include", "ajax-adapter/*",
+                                                   "--include", "SHA256SUMS", "--revision", "c1", "--local-dir", str(d)])
         self.assertIn("3 files match SHA256SUMS", r.stderr)
         self.assertEqual((d / "REVISION").read_text(), f"{self.PIN}\n")
 

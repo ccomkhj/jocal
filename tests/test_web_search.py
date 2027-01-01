@@ -208,7 +208,7 @@ class WebSearchSession(JocalTest):
         argv = self.pi_run()["argv"]
         return [argv[i + 1] for i, a in enumerate(argv) if a == "--extension"]
 
-    def test_off_by_default_pi_gets_no_web_search(self):
+    def test_with_web_search_empty_pi_gets_no_web_search(self):
         self.write_conf()
         r = self.jocal("pi")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -279,7 +279,13 @@ class WebSearchSession(JocalTest):
                       f"--extension {self.state}/pi/web_search.ts ", r.stdout)
         self.assertIsNone(self.pi_run())
         self.write_conf()
-        self.assertIn("web search: off (WEB_SEARCH is empty)", self.jocal("pi", "--explain").stdout)
+        self.assertIn("web search: off (WEB_SEARCH is empty, or --no-web)", self.jocal("pi", "--explain").stdout)
+
+    def test_no_web_turns_it_off_for_one_session(self):
+        self.write_conf("WEB_SEARCH=duckduckgo")
+        self.jocal("pi", "--no-web")
+        self.assertEqual(self.tools(), "read,edit,write,bash")
+        self.assertNotIn("web_search.ts", self.pi_run()["files"])
 
     def test_claude_gets_no_web_search_and_says_so(self):
         self.write_conf("WEB_SEARCH=duckduckgo")

@@ -18,6 +18,20 @@ NODE = shutil.which("node")
 DATA = json.loads((REPO / "bench" / "research.json").read_text())
 
 
+@unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is macOS only")
+class Sandbox(unittest.TestCase):
+    def test_a_model_writes_only_in_its_folder_and_cant_read_the_answers(self):
+        with tempfile.TemporaryDirectory() as work:
+            def run(cmd):
+                return subprocess.run([*bench.sandbox(work), "bash", "-c", cmd], cwd=work, capture_output=True).returncode
+            target = REPO / "bench-sandbox-test"   # outside the temporary folders
+            self.addCleanup(target.unlink, missing_ok=True)
+            self.assertEqual(run("echo x >inside && cat inside"), 0)
+            self.assertNotEqual(run(f"echo x >'{target}'"), 0)
+            self.assertFalse(target.exists())
+            self.assertNotEqual(run(f"cat '{REPO}/bench/research.json'"), 0)
+
+
 @unittest.skipUnless(NODE, "node is not on PATH")
 class Fixtures(unittest.TestCase):
     def setUp(self):
@@ -79,10 +93,11 @@ class EndToEnd(JocalTest):
         self.write_conf()
         self.start_runtime()
         r = subprocess.run([sys.executable, str(REPO / "bench" / "bench.py"), "research", "--models", "4b", "--runs", "1"],
-                           env=self.env | {"JOCAL_BENCH_RESULTS": str(self.tmp / "results")}, cwd=self.project, capture_output=True, text=True, timeout=120)
+                           env=self.env | {"JOCAL_BENCH_RESULTS": str(self.tmp / "results"), "TMPDIR": tempfile.gettempdir()}, cwd=self.project, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
         pi = self.pi_run()
         self.assertEqual(pi["argv"][-2], "-p")
+        self.assertNotIn(str(REPO), pi["cwd"])   # the answers are in the repo
         self.assertIn("web_fetch", pi["argv"][pi["argv"].index("--tools") + 1])
         self.assertRegex(pi["env"]["JOCAL_WEB_SEARCH_URL"], r"^http://127\.0\.0\.1:\d+/html/$")
         self.assertEqual(pi["env"]["JOCAL_WEB_FETCH_ALLOW_LOOPBACK_PORT"], pi["env"]["JOCAL_WEB_SEARCH_URL"].split(":")[2].split("/")[0])

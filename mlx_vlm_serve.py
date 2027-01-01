@@ -15,17 +15,24 @@ It serves one model, with its adapter, and never without it:
   started model would come back later without its adapter. It lists no other models.
 - it listens on 127.0.0.1 only, offline, with its prompt cache in memory only.
 - a request without a seed gets a new one, not mlx-vlm's fixed seed 0 (an agent would repeat the same choice).
-The last three follow Ajax's own serve_ajax.py (pewdsiepie/Ajax-9B-MLX-4bit), reviewed at the pinned commit.
+- a request without a temperature or top_p gets oMLX's defaults, so models on either runtime sample alike. mlx-vlm's
+  is greedy, which would also make the seed moot.
+- a malformed tool argument goes to the agent, which tells the model to try again. mlx-vlm fails the whole request.
+All but the first and the last two follow Ajax's own serve_ajax.py (pewdsiepie/Ajax-9B-MLX-4bit), reviewed at the pinned commit.
 
 The checks before `main` need no mlx, so the suite runs them with plain Python.
 """
 import argparse
+import importlib
 import json
 import os
 import secrets
 import struct
 import sys
 from pathlib import Path
+
+
+OMLX_SAMPLING = {"temperature": 1.0, "top_p": 0.95}   # oMLX 0.7.0's defaults
 
 
 class AdapterError(Exception):
@@ -117,14 +124,18 @@ def main(argv):
                       APC_ENABLED="1", APC_DISK_ENABLED="0")
     os.environ.setdefault("APC_MEMORY_MAX_GB", "1")
     os.environ.setdefault("APC_CHECKPOINT_INTERVAL_TOKENS", "512")
+    # mlx-vlm's 2048 runs a 16 GB Mac out of GPU memory about 10K tokens into a prompt; 512 reads it just as fast.
+    os.environ.setdefault("PREFILL_STEP_SIZE", "512")
 
     import mlx.core as mx
     from mlx.utils import tree_flatten
     import mlx_vlm.utils as vlm_utils
     import mlx_vlm.server as server
-    import mlx_vlm.server.app as app
     from mlx_vlm.server import request_normalization
+    from mlx_vlm.tools.parsers import qwen3_coder
     from fastapi import HTTPException
+
+    app = importlib.import_module("mlx_vlm.server.app")   # `import ... as app` gives the FastAPI object of that name
 
     mx.set_memory_limit(int(a.memory_limit_gb * 2**30))
 
@@ -166,11 +177,26 @@ def main(argv):
 
     def seeded(request, *args, **kwargs):
         built = build(request, *args, **kwargs)
-        if "seed" not in getattr(request, "model_fields_set", ()):
+        sent = getattr(request, "model_fields_set", ())
+        if "seed" not in sent:
             built.seed = secrets.randbits(31)
+        for name, default in OMLX_SAMPLING.items():
+            if name not in sent:
+                setattr(built, name, default)
         return built
 
     request_normalization._build_gen_args = seeded
+
+    convert = qwen3_coder._convert_param_value
+
+    def lenient(value, name, config):
+        """A tool argument that isn't what its schema asks for, as the text the model wrote, like oMLX does."""
+        try:
+            return convert(value, name, config)
+        except (ValueError, SyntaxError, TypeError):
+            return value
+
+    qwen3_coder._convert_param_value = lenient
 
     sys.argv = ["mlx_vlm.server", "--host", "127.0.0.1", "--port", str(a.port), "--model", model,
                 "--adapter-path", adapter, "--max-kv-size", str(a.max_kv_size), "--max-tokens", str(a.max_tokens),

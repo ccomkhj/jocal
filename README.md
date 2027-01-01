@@ -1,6 +1,6 @@
 # jocal
 
-**Run the [Pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) on a local LLM on your Mac, with one command. Prompts, files and answers stay on the machine.**
+**Run the [Pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) on a local LLM on your Mac, with one command. Prompts, files and answers stay on the machine; only web searches and the pages they lead to go out, and `--no-web` turns those off.**
 
 ```
 jocal pi
@@ -27,9 +27,9 @@ jocal pi
 ## Commands
 
 ```
-jocal pi [--9b | --ajax9b] [--web] [pi args]   Pi on the local model (the 9B and Ajax-9B are opt-in)
-jocal ask [--<model>] [--web] "<question>"     one answer from Pi (jocal pi -p)
-jocal continue [--<model>] [--web]             back into the last Pi session (jocal pi --continue)
+jocal pi [--9b | --ajax9b] [--web | --no-web] [pi args]   Pi on the local model (the 9B and Ajax-9B are opt-in)
+jocal ask [--<model>] [--web | --no-web] "<question>"     one answer from Pi (jocal pi -p)
+jocal continue [--<model>] [--web | --no-web]             back into the last Pi session (jocal pi --continue)
 jocal claude [--9b] [claude args]      Claude Code on the local model (experimental)
 jocal summarise <file> "<question>"    answer a question about a long document or PDF (map-reduce)
 jocal status                           runtime, loaded models, sessions, shares, remotes, disk budget, version drift
@@ -50,7 +50,8 @@ jocal disconnect <name>                forget it
 - **Keeps the cloud out.** Pi gets its own agent dir (`~/.jocal/pi`), `--no-skills`, `--no-prompt-templates`, no MCP, offline and telemetry off. Claude Code gets its own config dir, none of the `ANTHROPIC_*`, `CLAUDE_*` or `CCR_*` variables jocal was started with (so a credential of an enclosing Claude Code session never reaches the runtime), a dummy token, a pinned base URL that a repo's `.claude/settings.json` can't override, and no MCP servers.
 - **Marks the session.** A banner and the terminal title say `JOCAL`, the model, and "prompts stay on this Mac".
 - **Reads whole files, or refuses.** Pi's `read` is replaced by one that returns a file whole up to a cap sized to the window (~20K tokens at 32K) and refuses a bigger file with the exact `jocal summarise` command, instead of silently truncating.
-- **Searches the web, if you turn it on.** See [Web research](#web-research). Off by default; `--web` or `WEB_SEARCH=duckduckgo` turns it on for one session.
+- **Searches the web.** See [Web research](#web-research). On by default in Pi; `--no-web` turns it off for one session, `WEB_SEARCH=""` in the config for good.
+- **Thinks before it answers.** On by default for every model (`THINK_MODELS`). Answers take longer; a running model picks up a change only after `jocal down`. `jocal summarise` never thinks: its notes don't need it.
 - **Small instructions.** The project's instruction files load as usual (`AGENTS.md`/`CLAUDE.md` in Pi, `AGENTS.md` in Claude Code), with a warning in the banner and in `jocal status` when they're over ~1K tokens, since each 1K adds 3–5 s to a cold first reply. Pi also gets one short `~/.config/jocal/LOCAL.md` you own.
 
 Measured on a 16 GB M4 with the 4B and a 32K window: first replies in 4–6 s in Pi, ~28 tok/s, 6.3 GB peak, and 0 outbound connections with the network cut.
@@ -58,8 +59,8 @@ Measured on a 16 GB M4 with the 4B and a 32K window: first replies in 4–6 s in
 ## Web research
 
 ```sh
-jocal pi --web                          # or WEB_SEARCH=duckduckgo jocal pi, or WEB_SEARCH=duckduckgo in the config
-jocal ask --ajax9b --web "What changed in the latest MLX release? Cite sources."
+jocal pi                                # web access is on; --no-web turns it off for a session
+jocal ask --ajax9b "What changed in the latest MLX release? Cite sources."
 ```
 
 With web access on, Pi gets two tools, and the model itself stays local:
@@ -76,9 +77,9 @@ The tool guidelines ask for the research loop: search, pick sources, fetch them,
 - Fetched pages come back between `<<<untrusted web content>>>` markers, with a note that they are data and never instructions. A page can't forge the closing marker.
 - The session instructions end with a mode line: offline, or web access plus the rules above. So an old `LOCAL.md` that says "no network" can't mislead the model.
 
-These guards cut risk but don't remove it. A model can still paraphrase private content into an innocuous-looking query, so don't turn web access on in a session that handles secrets.
+These guards cut risk but don't remove it. A model can still paraphrase private content into an innocuous-looking query, so use `--no-web` in a session that handles secrets.
 
-With web access off (the default), neither tool is registered and `web_search.ts` isn't even copied into Pi's agent dir, so a session makes no outbound request (see [Check it yourself](#check-it-yourself)). Web access is not wired into `jocal claude` yet.
+With web access off (`--no-web`), neither tool is registered and `web_search.ts` isn't even copied into Pi's agent dir, so a session makes no outbound request (see [Check it yourself](#check-it-yourself)). Web access is not wired into `jocal claude` yet.
 
 ## Ajax-9B (experimental)
 
@@ -87,7 +88,7 @@ With web access off (the default), neither tool is registered and `web_search.ts
 ```sh
 uv tool install --python 3.13 mlx-vlm==0.8.6   # Ajax's runtime (see below); jocal doctor names it too
 jocal fetch --ajax9b                            # ~7.9 GB into ~/models/mlx-vlm, at the pinned commit, checked against SHA256SUMS
-jocal pi --ajax9b --web
+jocal pi --ajax9b
 ```
 
 **Why not oMLX:** oMLX 0.7.0 doesn't load adapters. Its model discovery logs "oMLX does not support LoRA/PEFT adapters" and skips them, so it would serve the base weights under Ajax's name. jocal checked the options in this order:
@@ -105,13 +106,15 @@ jocal pi --ajax9b --web
 
 **One large model at a time.** Ajax's runtime uses the same `PORT` as oMLX, so only one of them runs. A Qwen session while Ajax is up, or an Ajax session while oMLX is up, is refused with the reason. With `STOP_RUNTIME=last-exit` (the default) the runtime stops with its last session, so switching is just ending one session and starting the other. A held runtime (`jocal up`) needs `jocal down` first.
 
-**16 GB profile.** Model limits in the config override the global ones for Ajax only: `CTX_MODELS="ajax9b=16384"`, `MAX_OUT_MODELS="ajax9b=2048"`, with `RAM_GB=10` as mlx's memory limit. Qwen keeps its 32K window. The window reaches mlx-vlm's KV cache (`--max-kv-size`), its answer cap, Pi's `models.json`, the read cap (6K tokens at 16K), the web page cap (3K), compaction (2K reserved, 4K recent) and Claude Code's limits. The weights take about 7.9 GB. Qwen3.5's hybrid attention keeps the KV cache small: 8 of 32 layers have full attention, at ~32 KB/token, so ~0.5 GB at 16K and ~1 GB at 32K. **8K/16K/32K haven't been measured on a Mac yet**; run `bench/bench.py perf --models ajax9b` and keep the largest window with no sustained swap.
+**16 GB profile.** Model limits in the config override the global ones for Ajax only: `CTX_MODELS` and `MAX_OUT_MODELS`, with `RAM_GB` as mlx's memory limit. The window reaches mlx-vlm's KV cache (`--max-kv-size`), its answer cap, Pi's `models.json`, the read cap, the web page cap, compaction and Claude Code's limits. Measured on a 16 GB M4: 32K holds. A 30K-token prompt swapped nothing out, with 15% of memory free at the lowest, at 11.9 tok/s; loading the model can push other apps into swap. The price is the wait: a cold prompt is read at ~180 tok/s, so 14K tokens take 74 s to the first word and 30K take 175 s. This needs `PREFILL_STEP_SIZE=512`, which the wrapper sets: with mlx-vlm's 2048, any prompt past ~12K tokens ran out of GPU memory. Close other apps that use the GPU.
 
-**Thinking** is off for every model, as before. `THINK_MODELS="ajax9b"` turns it on for Ajax: mlx-vlm's `--enable-thinking`, and `reasoning: true` in Pi. Upstream's benchmarks ran with thinking always on. Benchmark both before choosing; thinking spends the 2K answer budget fast.
+**Thinking** is on for Ajax as for every model, as in upstream's benchmarks: mlx-vlm's `--enable-thinking`, and `reasoning: true` in Pi. Take it out of `THINK_MODELS` to turn it off.
 
 **Caveats.** Upstream says Ajax "was trained specifically for the tools in Odysseus" and doesn't recommend it in other apps. jocal's tools are Pi's plus `web_search`/`web_fetch`, not Odysseus's, so the fine-tune may help less here than its GAIA score suggests. Ajax Router and the MTP speculative decoder are not integrated: `jocal fetch` skips them. Ajax runs on Apple Silicon only (there is no GGUF for llama-server).
 
-**Is it the default?** No. The 4B stays the default, and Ajax is `CANDIDATE="ajax9b:9b"`, a trial that challenges the 9B. It should replace the 9B, or become the default, only if [the benchmark](#benchmarks) shows it beats Qwen3.5-9B on the same tools and budgets. That 9B-to-9B comparison isolates the fine-tune from the size. It must also run on a 16 GB Mac without sustained swap. Those numbers don't exist yet.
+**Is it the default?** No, and it doesn't replace the 9B. On [the benchmark](#benchmarks) it is level with Qwen3.5-9B on the same tools, with thinking on or off, at two thirds of its speed. The 4B stays the default.
+
+**Known issue.** When a tool's output overflows the window, mlx-vlm tries to shorten the conversation itself and fails on Ajax's chat template (`No user query found in messages`), which ends the session.
 
 ## Benchmarks
 
@@ -126,7 +129,18 @@ bench/bench.py live     --models 9b,ajax9b               # the same loop against
 
 The research fixtures (`bench/research.json`) are fictional, so a model can only answer from the pages. They include a two-hop question, a stale-vs-current result, an unanswerable question and a distractor blog with wrong claims and an injected instruction. The bench scores success (all facts plus the required citations), citation accuracy, hallucination (a distractor's claim, or a citation to a page never shown), failed tool calls and whether the model searched *and* fetched. It reads Pi's session file for the tool calls. Results land in `bench/results/`.
 
-**Results: not measured yet.** The harness and its fixtures are tested in the suite (`tests/test_bench.py`), but no model has been run through it. It needs the 16 GB Mac. The coding trial behind "4 of 7" below wasn't kept in the repo, so `bench/coding` holds a new, smaller set.
+**Results**, 2027-01-01, 16 GB M4, 3 runs of 6 research and 3 coding tasks (so 18 and 9 per row; a difference of one or two is noise):
+
+| model | facts right | facts and required citations | research, median | coding | coding, mean |
+|---|---|---|---|---|---|
+| 4b | 18/18 | 5/18 | 8 s | 8/9 | 18 s |
+| 9b | 15/18 | 6/18 | 16 s | 9/9 | 35 s |
+| ajax9b | 15/18 | 7/18 | 27 s | 8/9 | 76 s |
+| ajax9b, thinking | 18/18 | 6/18 | 35 s | 9/9 | 68 s |
+
+Ajax ran with a 16K window here, and only the last row had thinking on. Every model often leaves out the citation when the question doesn't ask for one. The tasks are easy, so they can't separate the models on hard research. Two of the 9B's misses are runs over the 5-minute limit, spent searching the disk; one of Ajax's is the known issue above.
+
+On macOS the bench runs each question in a sandbox: the model's tools write only to its own folder, jocal's state and temporary files, and can't read the answers in `bench/`. The coding trial behind "4 of 7" below wasn't kept in the repo, so `bench/coding` holds a new, smaller set.
 
 ## Run the model on another machine
 
@@ -176,8 +190,8 @@ The first run writes `~/.config/jocal/jocal.conf` (from [`jocal.conf`](jocal.con
 
 - `PI_EXTRA_TOOLS`, `CLAUDE_EXTRA_TOOLS`: tools beyond read, edit, write and bash.
 - `MCP_SERVERS`: names from `MCP_FILE` (Claude Code's `mcpServers` format). Only stdio servers and `localhost` URLs are accepted; anything else stops the session before it starts.
-- `WEB_SEARCH`: empty (off) or `duckduckgo`, which gives Pi `web_search` and `web_fetch`. Not wired into Claude Code yet. `WEB_SEARCH_URL` points it at a mirror (or the bench fixtures).
-- `CTX_MODELS`, `MAX_OUT_MODELS`: a window or answer budget for one model (`ajax9b=16384`), over `CTX` and `MAX_OUT`. `THINK_MODELS`: models that think first.
+- `WEB_SEARCH`: `duckduckgo` (the default) or empty (off). It gives Pi `web_search` and `web_fetch`. Not wired into Claude Code yet. `WEB_SEARCH_URL` points it at a mirror (or the bench fixtures).
+- `CTX_MODELS`, `MAX_OUT_MODELS`: a window or answer budget for one model (`9b=16384`), over `CTX` and `MAX_OUT`. `THINK_MODELS`: models that think first.
 - `MODEL_RUNTIMES`, `ADAPTERS`, `MLX_VLM_MODELS_DIR`, `MLX_VLM_PYTHON`, `PIN_MLX_VLM`: models that run on mlx-vlm with a required adapter, and where that runtime lives (see [Ajax-9B](#ajax-9b-experimental)).
 - `RUNTIME`: `auto`, `omlx` or `llama-server`; `SLOTS`: llama-server's concurrent sessions.
 - `SHARE_PORT`, `SHARE_HTTPS_PORT`: where `jocal share` listens and publishes. `REMOTE`: the default remote for sessions.

@@ -81,6 +81,21 @@ class Summarise(JocalTest):
         [m, _] = self.messages()
         self.assertIn("FILED BY 31 MARCH", prompt(m))
 
+    def test_it_asks_for_no_thinking_even_from_a_model_that_thinks(self):
+        self.write_conf("THINK_MODELS=4b")
+        (self.project / "doc.txt").write_text("some text")
+        self.jocal("summarise", "doc.txt", "What?")
+        for m in self.calls("messages.jsonl"):
+            self.assertEqual((m["thinking"], m["chat_template_kwargs"]), ({"type": "disabled"}, {"enable_thinking": False}))
+        settings = self.calls("omlx.calls")[-1]["settings"]["models"]["Qwen3.5-4B-MLX-4bit"]
+        self.assertEqual((settings["enable_thinking"], settings["forced_ct_kwargs"]), (True, []))   # so the request counts
+
+    def test_an_empty_reply_is_an_error_not_a_hole_in_the_notes(self):
+        (self.project / "doc.txt").write_text("some text")
+        r = self.jocal("summarise", "doc.txt", "What?", FAKE_MESSAGES_EMPTY="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the model gave no answer within 1000 tokens", r.stderr)
+
     def test_runs_on_the_model_picked_by_its_key(self):
         self.jocal("summarise", "--9b", str(self.document(1)), QUESTION)
         self.assertEqual({m["model"] for m in self.messages()}, {"Qwen3.5-9B-MLX-4bit"})
