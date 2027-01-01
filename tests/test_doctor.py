@@ -55,3 +55,18 @@ class Doctor(JocalTest):
         self.jocal("doctor")
         self.assertFalse(self.runtime_answers())
         self.assertEqual(self.omlx_calls(), [])
+
+    def test_what_dictation_needs_is_optional_and_named_with_its_command(self):
+        self.fetched("Qwen3.5-4B-MLX-4bit")
+        speech = self.tmp / "speech"
+        self.write_conf(f'MODELS_DIR={self.models}\nSPEECH_DIR={speech}\nPIN_SPEECH="org/whisper@c1:tiny.bin"')
+        r = self.jocal("doctor", WHISPER_BIN="/nonexistent/whisper-cli", FAKE_NO_XCODE="1")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("optional: whisper-cli: brew install whisper-cpp", r.stdout)
+        self.assertIn("optional: speech model: jocal fetch speech", r.stdout)
+        self.assertIn("optional: swiftc: xcode-select --install", r.stdout)
+        speech.mkdir()
+        (speech / "tiny.bin").write_text("weights")
+        r = self.jocal("doctor")
+        for line in ("ok: whisper-cli found", f"ok: speech model in {speech}", "ok: swiftc found"):
+            self.assertIn(line, r.stdout)

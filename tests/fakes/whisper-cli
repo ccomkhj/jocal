@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Fake whisper-cli: records its argv and pid to $FAKE_RECORD/whisper.json and prints FAKE_WHISPER_TEXT (default: a
+sentence over two segments, as whisper prints them). FAKE_WHISPER_STDERR goes to stderr, FAKE_WHISPER_EXIT is its
+status. With FAKE_WHISPER_WAIT=1 it records and then runs until it is killed."""
+import json, os, sys, time
+from pathlib import Path
+
+record = Path(os.environ["FAKE_RECORD"]) / "whisper.json"
+record.with_suffix(".tmp").write_text(json.dumps({"argv": sys.argv[1:], "pid": os.getpid()}))
+record.with_suffix(".tmp").rename(record)
+while os.environ.get("FAKE_WHISPER_WAIT"):
+    time.sleep(0.05)
+print(os.environ.get("FAKE_WHISPER_TEXT", "\n Call Anna\n  on Friday. "))
+print(os.environ.get("FAKE_WHISPER_STDERR", "read_audio_data: trying to decode with miniaudio"), file=sys.stderr)
+sys.exit(int(os.environ.get("FAKE_WHISPER_EXIT", "0")))

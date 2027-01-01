@@ -7,13 +7,14 @@
 #   jocal ask [--copy] [--<model key>] [--remote <name>] "<question>"   one answer, about what is piped in if anything;
 #                                                   --copy puts it on the clipboard and prints none of it
 #   jocal summarise [--<model key>] [--remote <name>] <file> "<question>"   answer from a document of any length
+#   jocal transcribe <audio file>                   the words spoken in it, as one line (whisper-cli, loaded for this only)
 #   jocal up [--<model key>] | down [--force]       start the runtime and hold it up until `down` / stop it
 #   jocal share [--<model key>] | unshare           share the model on your tailnet, one key per person / stop
 #   jocal key add <person> | rotate <person> | list | revoke <person>   who may use this machine's share; add and
 #                                                   rotate print the person's invite
 #   jocal connect <name> | disconnect <name>        use another machine's share; connect asks for the invite
 #                                                   (or reads it piped in), then `--remote <name>`
-#   jocal status | doctor | fetch [--<model key>]   what runs and what's missing / download a model at its pin
+#   jocal status | doctor | fetch [--<model key> | speech]   what runs and what's missing / download a model at its pin
 # Plain `pi` and `claude` stay on the cloud model.
 set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -21,7 +22,7 @@ here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 CONFIG=${JOCAL_CONFIG:-$HOME/.config/jocal/jocal.conf}
 STATE=${JOCAL_STATE:-$HOME/.jocal}
 env_pi_bin=${PI_BIN:-} env_omlx_bin=${OMLX_BIN:-} env_claude_bin=${CLAUDE_BIN:-} env_hf_bin=${HF_BIN:-}   # an env override beats the config
-env_llama_bin=${LLAMA_SERVER_BIN:-} env_tailscale_bin=${TAILSCALE_BIN:-}
+env_llama_bin=${LLAMA_SERVER_BIN:-} env_tailscale_bin=${TAILSCALE_BIN:-} env_whisper_bin=${WHISPER_BIN:-}
 env_web_search=${WEB_SEARCH-} env_web_search_set=${WEB_SEARCH+1}   # so does WEB_SEARCH, even empty: on or off for one session
 env_remote=${JOCAL_REMOTE-} env_remote_set=${JOCAL_REMOTE+1}       # and JOCAL_REMOTE over REMOTE
 env_mcp_remote=${MCP_REMOTE-} env_mcp_remote_set=${MCP_REMOTE+1}   # and MCP_REMOTE, the same way
@@ -47,6 +48,7 @@ CLAUDE_BIN=${env_claude_bin:-${CLAUDE_BIN:-claude}}
 HF_BIN=${env_hf_bin:-${HF_BIN:-hf}}
 LLAMA_SERVER_BIN=${env_llama_bin:-${LLAMA_SERVER_BIN:-llama-server}}
 TAILSCALE_BIN=${env_tailscale_bin:-${TAILSCALE_BIN:-tailscale}}
+WHISPER_BIN=${env_whisper_bin:-${WHISPER_BIN:-whisper-cli}}
 
 # The runtime that serves models on this machine: oMLX on Apple Silicon, llama-server anywhere else (a Linux GPU box).
 # Each has its own models (MLX folders for oMLX, GGUF files for llama-server) and its own state dir.
@@ -329,6 +331,64 @@ summarise() {
   mkdir -p "$STATE/summaries"
   export JOCAL_API_KEY=$REMOTE_KEY   # exported, not an `env` argument: it is the remote's key
   leased_exec "summarise $KEY" -- python3 "$here/summarise.py" "$1" "$2" --url "$URL" --model "$model" --notes "$notes" --max-out "$MAX_OUT"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Speech: `jocal transcribe`. whisper-cli loads the speech model, prints the words and exits, so nothing stays in
+# memory; it is no part of the runtime and takes no lease.
+# ---------------------------------------------------------------------------------------------------------------
+
+# The model file in SPEECH_DIR that PIN_SPEECH names.
+speech_model() {
+  local f IFS=   # unset, so a space in SPEECH_DIR doesn't split the glob
+  # shellcheck disable=SC2231  # the pin's part after the colon is a glob
+  for f in "$SPEECH_DIR"/${PIN_SPEECH##*:}; do [ ! -f "$f" ] || { echo "$f"; return 0; }; done
+  return 1
+}
+
+WHISPER_HINT="brew install whisper-cpp"
+SPEECH_HINT="jocal fetch speech"
+SWIFTC_HINT="xcode-select --install"
+
+# macOS has a /usr/bin/swiftc even without the developer tools; running that one only opens their installer.
+has_swiftc() { xcode-select -p >/dev/null 2>&1 && command -v swiftc >/dev/null; }
+
+# Says what speech recognition lacks here, with the command that fixes it, and fails if it lacks anything.
+speech_ready() {
+  local ok=0
+  command -v "$WHISPER_BIN" >/dev/null || { echo "jocal: whisper-cli is missing; install it with: $WHISPER_HINT" >&2; ok=1; }
+  speech_model >/dev/null || { echo "jocal: no speech model in $SPEECH_DIR; fetch it with: $SPEECH_HINT" >&2; ok=1; }
+  return "$ok"
+}
+
+# `jocal transcribe <audio file>`: the words as one line on stdout, an empty one when there are none.
+transcribe() {
+  { [ $# -eq 1 ] && [ -n "$1" ] && [[ $1 != -* ]]; } || { echo "usage: jocal transcribe <audio file>" >&2; exit 2; }
+  [ -f "$1" ] || { echo "jocal: no such file: $1" >&2; exit 2; }
+  speech_ready || exit 1
+  local model out status=0 why words=(); model=$(speech_model)
+  # Its output goes through a file already unlinked, so the words are never left on disk, however this ends.
+  out=$(mktemp -d)
+  # shellcheck disable=SC2094  # written and read through separate descriptors on purpose
+  exec 3>"$out/words" 4<"$out/words" 5>"$out/err" 6<"$out/err"
+  rm -rf "$out"
+  # In the background, so a signal to jocal is handled at once and ends whisper-cli too (Esc while dictating).
+  trap 'transcribe_signal 129' HUP; trap 'transcribe_signal 130' INT; trap 'transcribe_signal 143' TERM
+  "$WHISPER_BIN" -m "$model" -f "$1" -l "$DICTATE_LANGUAGE" -nt -np ${DICTATE_WORDS:+--prompt "$DICTATE_WORDS"} >&3 2>&5 &
+  wait $! || status=$?
+  # whisper-cli also exits 0 on an argument it refuses (an unknown language), with an `error:` line among its usage.
+  why=$(awk '/^error:/ && !error {error = $0} {last = $0} END {print error ? error : last}' <&6)
+  if [ "$status" -ne 0 ] || [[ $why == error:* ]]; then
+    why=${why#error: }; echo "jocal: whisper-cli failed: ${why:-exit $status}" >&2; exit 1
+  fi
+  read -r -d '' -a words <&4 || true   # split on whitespace, joined again with single spaces
+  echo "${words[*]-}"
+}
+
+transcribe_signal() {
+  # shellcheck disable=SC2046  # one pid, or none
+  kill $(jobs -p) 2>/dev/null || true
+  wait; exit "$1"
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1188,13 +1248,25 @@ model_pin() {
   set -f; for entry in $PIN_MODELS; do [ "${entry%%=*}" != "$1" ] || echo "${entry#*=}"; done; set +f
 }
 
-# `jocal fetch [--<key>]`: the model's PIN_MODELS commit into MODELS_DIR/<id>, with that pin in its REVISION.
-# A pin is <hf repo>@<commit>, or <hf repo>@<commit>:<glob> to take only the matching files (one GGUF quant).
+# `jocal fetch [--<key>]`: the model's PIN_MODELS commit into MODELS_DIR/<id>. `jocal fetch speech`: PIN_SPEECH's into
+# SPEECH_DIR.
 fetch() {
+  if [ "$*" = speech ]; then
+    # The file is part of this pin: its repo holds every size of the model, tens of GB.
+    [[ $PIN_SPEECH == ?*@?*:?* ]] || { echo "jocal: PIN_SPEECH in $CONFIG is not <hf repo>@<commit>:<file>" >&2; exit 2; }
+    fetch_pin "$PIN_SPEECH" "$SPEECH_DIR"; return
+  fi
   parse_local_args "$@"
-  [ ${#ARGS[@]} -eq 0 ] || { echo "jocal: fetch takes only a model key, like --9b" >&2; exit 2; }
-  local model pin dir; model=$(model_id "$KEY") pin=$(model_pin "$KEY") dir=$MODELS_DIR/$model
+  [ ${#ARGS[@]} -eq 0 ] || { echo "jocal: fetch takes only a model key, like --9b, or speech" >&2; exit 2; }
+  local pin; pin=$(model_pin "$KEY")
   [[ $pin == ?*@?* ]] || { echo "jocal: model $KEY has no <hf repo>@<commit> in PIN_MODELS ($CONFIG)" >&2; exit 2; }
+  fetch_pin "$pin" "$MODELS_DIR/$(model_id "$KEY")"
+}
+
+# Downloads pin $1 into folder $2, with that pin in its REVISION.
+# A pin is <hf repo>@<commit>, or <hf repo>@<commit>:<glob> to take only the matching files (one GGUF quant).
+fetch_pin() {
+  local pin=$1 dir=$2
   local repo=${pin%%@*} rev=${pin#*@} include=()
   if [[ $rev == *:* ]]; then include=(--include "${rev#*:}"); rev=${rev%%:*}; fi
   command -v "$HF_BIN" >/dev/null || {
@@ -1242,6 +1314,11 @@ doctor() {
   check optional "hf CLI" "uv tool install huggingface_hub (for jocal fetch)" "$(command -v "$HF_BIN" >/dev/null && echo found)"
   check optional pdftotext "brew install poppler (for PDFs in jocal summarise)" "$(command -v pdftotext >/dev/null && echo found)"
   check optional Tailscale "https://tailscale.com/download (for jocal share and remotes)" "$(command -v "$TAILSCALE_BIN" >/dev/null && echo found)"
+  if [ "$PLATFORM" = "Darwin arm64" ]; then
+    check optional whisper-cli "$WHISPER_HINT (for jocal dictate)" "$(command -v "$WHISPER_BIN" >/dev/null && echo found)"
+    check optional "speech model" "$SPEECH_HINT (for jocal dictate)" "$(speech_model >/dev/null && echo "in $SPEECH_DIR")"
+    check optional swiftc "$SWIFTC_HINT (for jocal dictate)" "$(has_swiftc && echo found)"
+  fi
   share_state
   case $SHARE_STATE in
     half-up) echo "missing: share at $(share_url): $SHARE_DOWN; jocal share brings it back"; failed=1 ;;
@@ -1257,6 +1334,7 @@ case $CMD in
   continue) CONTINUE=1; session pi "$@" ;;
   ask) ask "$@" ;;
   summarise) summarise "$@" ;;
+  transcribe) transcribe "$@" ;;
   up) parse_local_args "$@"; [ ${#ARGS[@]} -eq 0 ] || { echo "jocal: up takes only a model key, like --9b" >&2; exit 2; }
       up --hold ;;
   down) down "$@" ;;
