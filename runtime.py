@@ -1,4 +1,4 @@
-"""One request to the runtime's /v1/messages, for the commands that talk to it without a harness (ask, summarise).
+"""One request to the runtime's /v1/messages, for the commands that talk to it without a harness (ask, write, summarise).
 Stdlib only. A remote's key comes from JOCAL_API_KEY in the environment."""
 
 import http.client

@@ -7,6 +7,8 @@
 #   jocal ask [--copy] [--<model key>] [--remote <name>] "<question>"   one answer, about what is piped in if anything;
 #                                                   --copy puts it on the clipboard and prints none of it
 #   jocal summarise [--<model key>] [--remote <name>] <file> "<question>"   answer from a document of any length
+#   jocal write [--<model key>]                     for the dictation app: loads the model, then reads what to write or
+#                                                   answer on stdin and prints it, both as JSON (write.py)
 #   jocal transcribe <audio file>                   the words spoken in it, as one line (whisper-cli, loaded for this only)
 #   jocal dictate [off]                             hold a key anywhere on this Mac, speak, and the words are typed at the
 #                                                   cursor (docs/dictation.md); run it again after a config change
@@ -320,6 +322,17 @@ ask() {
     --url "$URL" --model "$(model_id "$KEY")" --max-out "$MAX_OUT" --cap-tokens "$READ_CAP" -- "$1"
 }
 
+# What a spoken request asks for (write.py), under a lease like a session. On this machine whatever REMOTE says: the
+# dictation app sends it the text selected in any other app.
+write() {
+  parse_local_args "$@"
+  if [ -n "$EXPLAIN" ] || [ ${#ARGS[@]} -ne 0 ]; then
+    echo "usage: jocal write [--<model key>]   (write.py says what it reads and prints)" >&2; exit 2
+  fi
+  export JOCAL_API_KEY=''   # a remote's key is not for this runtime
+  leased_exec "write $KEY" -- python3 "$here/write.py" --url "$URL" --model "$(model_id "$KEY")" --max-out "$MAX_OUT" --cap-tokens "$READ_CAP"
+}
+
 # Map-reduce over a document (summarise.py), under a lease like a session; notes go to $STATE/summaries/.
 summarise() {
   parse_args "$@"; set -- ${ARGS[@]+"${ARGS[@]}"}
@@ -540,8 +553,10 @@ leased_signal() {
 
 # Clears the title, releases the lease and, if it was the last one, stops a runtime that a session started.
 # The leases are checked and the runtime stopped under the runtime lock, so a session starting meanwhile either
-# shows up in that check or waits in `up` until the stop is over and starts a fresh oMLX.
+# shows up in that check or waits in `up` until the stop is over and starts a fresh oMLX. A second signal would end
+# this halfway and leave the runtime in memory, so from here on signals are ignored.
 leased_exit() {
+  trap '' HUP INT TERM
   [ -z "$LEASED_TITLE" ] || printf '\e]0;\a' >&2
   rm -f "$STATE/leases/$$" "$STATE/stderr.$$"
   if [ -z "$REMOTE" ] && [ "$STOP_RUNTIME" = last-exit ] && [ -e "$RUNTIME_HOME/pid" ] && [ ! -e "$RUNTIME_HOME/held" ]; then
@@ -1430,6 +1445,7 @@ case $CMD in
   continue) CONTINUE=1; session pi "$@" ;;
   ask) ask "$@" ;;
   summarise) summarise "$@" ;;
+  write) write "$@" ;;
   transcribe) transcribe "$@" ;;
   dictate) dictate "$@" ;;
   up) parse_local_args "$@"; [ ${#ARGS[@]} -eq 0 ] || { echo "jocal: up takes only a model key, like --9b" >&2; exit 2; }
