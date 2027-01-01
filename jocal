@@ -13,6 +13,7 @@
 #                                                   rotate print the person's invite
 #   jocal connect <name> | disconnect <name>        use another machine's share; connect asks for the invite
 #                                                   (or reads it piped in), then `--remote <name>`
+#   jocal models                               list local weights across runtimes and the Hugging Face hub
 #   jocal status | doctor | fetch [--<model key>]   what runs and what's missing / download a model at its pin
 # Plain `pi` and `claude` stay on the cloud model.
 set -euo pipefail
@@ -25,14 +26,23 @@ env_llama_bin=${LLAMA_SERVER_BIN:-} env_tailscale_bin=${TAILSCALE_BIN:-}
 env_web_search=${WEB_SEARCH-} env_web_search_set=${WEB_SEARCH+1}   # so does WEB_SEARCH, even empty: on or off for one session
 env_remote=${JOCAL_REMOTE-} env_remote_set=${JOCAL_REMOTE+1}       # and JOCAL_REMOTE over REMOTE
 env_mcp_remote=${MCP_REMOTE-} env_mcp_remote_set=${MCP_REMOTE+1}   # and MCP_REMOTE, the same way
-if [ ! -e "$CONFIG" ]; then
+if [ "${1:-}" != models ] && [ ! -e "$CONFIG" ]; then
   mkdir -p "$(dirname "$CONFIG")" && cp "$here/jocal.conf" "$CONFIG"
   echo "jocal: wrote a starter config to $CONFIG" >&2
 fi
 # shellcheck source=SCRIPTDIR/jocal.conf
 source "$here/jocal.conf"   # the defaults, for any key the user's config leaves out
 # shellcheck source=/dev/null
-source "$CONFIG"
+if [ -e "$CONFIG" ]; then source "$CONFIG"; fi
+# Resolve defaults after user overrides, before selecting a runtime.
+MODELS_DIR=${MODELS_DIR:-$MODELS_ROOT/mlx}
+GGUF_MODELS_DIR=${GGUF_MODELS_DIR:-$MODELS_ROOT/gguf}
+MLX_VLM_MODELS_DIR=${MLX_VLM_MODELS_DIR:-$MODELS_ROOT/mlx-vlm}
+SPEECH_DIR=${SPEECH_DIR:-$MODELS_ROOT/whisper}
+if [ "${1:-}" = models ]; then
+  [ "$#" -eq 1 ] || { echo "usage: jocal models" >&2; exit 2; }
+  exec python3 "$here/models.py" "$MODELS_ROOT" "$MODELS_DIR" "$GGUF_MODELS_DIR" "$MLX_VLM_MODELS_DIR" "$SPEECH_DIR"
+fi
 if [ -n "$LOCAL_INSTRUCTIONS" ] && [ ! -e "$LOCAL_INSTRUCTIONS" ]; then
   mkdir -p "$(dirname "$LOCAL_INSTRUCTIONS")" && cp "$here/LOCAL.md" "$LOCAL_INSTRUCTIONS"
   echo "jocal: wrote starter local instructions to $LOCAL_INSTRUCTIONS" >&2

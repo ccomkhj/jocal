@@ -12,6 +12,7 @@ jocal ask [--copy] "<question>"        one answer, about whatever you pipe in
 jocal summarise <file> "<question>"    one answer about a long document or PDF
 
 jocal doctor                           what is installed and what is missing
+jocal models                           list local weights, sizes, revisions and paths
 jocal fetch [--9b]                     download a model
 jocal status                           what is running, disk use, and version changes
 jocal up | down [--force]              keep the model running | stop it
@@ -115,6 +116,12 @@ jocal is tested on a 16 GB M4 Mac with oMLX 0.7.0, Pi 1.3.0 and Claude Code 2.1.
 - **MCP servers are off.** Name the ones you want in the [config](#config). To add a remote one for one session, run `MCP_REMOTE=linear jocal pi`. To sign in to a server, use `/mcp` inside the session.
 
 Measured on a 16 GB M4 with the 4B model and a 32K window: first replies took 4 to 6 seconds in Pi, output ran at about 28 tokens per second, and memory peaked at 6.3 GB.
+
+## Local weights
+
+Run `jocal models` to inspect MLX, GGUF, MLX-VLM, Whisper and Hugging Face weights offline. It counts shared files once, under the first entry that uses them. Sizes include model metadata. The inventory excludes runtime caches and private app storage. `jocal status` still checks the selected runtime's budget.
+
+Set `MODELS_ROOT` (default `~/models`) in your config to change the base directory. Explicit `MODELS_DIR` (mlx), `GGUF_MODELS_DIR` (gguf), `MLX_VLM_MODELS_DIR` (mlx-vlm) and `SPEECH_DIR` (whisper) take precedence. Remove old overrides to inherit the root. Changing the setting moves no files. The inventory checks both `huggingface/hub` under the root and the configured Hugging Face cache.
 
 ## Config
 
