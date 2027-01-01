@@ -408,7 +408,7 @@ dictate() {
     right-command|right-option|right-control) ;;
     *) echo "jocal: DICTATE_KEY=$DICTATE_KEY in $CONFIG is not one jocal knows (right-command, right-option or right-control)" >&2; exit 2 ;;
   esac
-  local ok=0 built='' never=()
+  local ok=0 built='' never=() always=()
   speech_ready || ok=1
   has_swiftc || { echo "jocal: swiftc is missing; install it with: $SWIFTC_HINT" >&2; ok=1; }
   [ "$ok" -eq 0 ] || exit 1
@@ -416,11 +416,12 @@ dictate() {
   [ "$(cat "$DICTATE_APP/Contents/Resources/sources" 2>/dev/null)" = "$(dictate_sources)" ] || { build_dictation; built=1; }
   quit_dictation
   [ -z "$built" ] || install_dictation
-  read -r -d '' -a never <<<"$DICTATE_NEVER" || true   # on one line, however the config wraps it
+  # Each on one line, however the config wraps it.
+  read -r -d '' -a never <<<"$DICTATE_NEVER" || true; read -r -d '' -a always <<<"$DICTATE_ALWAYS" || true
   # An app started by `open` gets none of this shell's environment, and runs in /.
   open -g --env PATH="$PATH" --env JOCAL_CONFIG="$(absolute "$CONFIG")" --env JOCAL_STATE="$(absolute "$STATE")" \
     --env WHISPER_BIN="$WHISPER_BIN" "$DICTATE_APP" \
-    --args --key "$DICTATE_KEY" --never "${never[*]-}" --jocal "$here/jocal" || { echo "jocal: could not start $DICTATE_APP" >&2; exit 1; }
+    --args --key "$DICTATE_KEY" --never "${never[*]-}" --always "${always[*]-}" --jocal "$here/jocal" || { echo "jocal: could not start $DICTATE_APP" >&2; exit 1; }
   echo "jocal: dictation is on: hold $DICTATE_KEY, speak, let go (Esc cancels; jocal dictate off quits it)"
 }
 

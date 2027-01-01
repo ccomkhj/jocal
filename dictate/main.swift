@@ -1,6 +1,7 @@
 // The app behind `jocal dictate`: hold the key, speak, let go, and the words are typed at the cursor.
 // machine.swift decides; this file is the keyboard, the microphone, the transcriber, the text field and the screen.
-//   --key <right-command|right-option|right-control> --never "<bundle id> ..." --jocal <path>, with JOCAL_STATE set
+//   --key <right-command|right-option|right-control> --never "<bundle id> ..."
+//   --always "<bundle id> ..." --jocal <path>, with JOCAL_STATE set
 // It keeps nothing: the audio is deleted after each run, and no key and no word is ever logged.
 
 import AppKit
@@ -39,7 +40,8 @@ enum TriggerKey: String {
 
 struct Settings {
     let key: TriggerKey
-    let never: Set<String>   // bundle ids
+    let never: Set<String>   // bundle ids, as in `always`
+    let always: Set<String>  // typed into without a text field to be seen, as terminals often show none
     let jocal: URL
     let audio: URL           // the folder recordings live in until they are transcribed
 
@@ -47,10 +49,11 @@ struct Settings {
     init?(_ arguments: [String], _ environment: [String: String]) {
         var options: [String: String] = [:]
         for i in stride(from: 1, to: arguments.count - 1, by: 2) { options[arguments[i]] = arguments[i + 1] }
-        guard let key = options["--key"].flatMap(TriggerKey.init), let never = options["--never"],
+        guard let key = options["--key"].flatMap(TriggerKey.init), let never = options["--never"], let always = options["--always"],
               let jocal = options["--jocal"], let state = environment["JOCAL_STATE"] else { return nil }
         self.key = key
         self.never = Set(never.split(separator: " ").map(String.init))
+        self.always = Set(always.split(separator: " ").map(String.init))
         self.jocal = URL(fileURLWithPath: jocal)
         audio = URL(fileURLWithPath: state).appendingPathComponent("dictate")
     }
@@ -163,12 +166,13 @@ final class Speech {
 
 /// Types into the text field in focus. Every accessibility call waits for the other app, so all of them are on `queue`.
 final class Typist {
-    private let never: Set<String>
+    private let never: Set<String>, always: Set<String>
     private let queue = DispatchQueue(label: "jocal.dictate.typist", qos: .userInitiated)
     private let system = AXUIElementCreateSystemWide()
 
-    init(never: Set<String>) {
+    init(never: Set<String>, always: Set<String>) {
         self.never = never
+        self.always = always
         AXUIElementSetMessagingTimeout(system, 0.5)   // on this element it holds for every call; the default is 6 s
     }
 
@@ -183,7 +187,7 @@ final class Typist {
     /// Types `text` into the field in focus in `app`, or calls `refused` where it must not or can't tell.
     func insert(_ text: String, into app: NSRunningApplication?, refused: @escaping () -> Void) {
         queue.async { [self] in
-            guard let field = field(in: app), let events = keyEvents(spaceBefore(field) + text) else { return refused() }
+            guard let lead = lead(in: app), let events = keyEvents(lead + text) else { return refused() }
             for event in events {
                 event.post(tap: .cghidEventTap)
                 usleep(1000)   // a slow app drops events that all come at once
@@ -191,14 +195,23 @@ final class Typist {
         }
     }
 
-    private func field(in app: NSRunningApplication?) -> AXUIElement? {
-        guard !IsSecureEventInputEnabled(), let app, let id = app.bundleIdentifier, !never.contains(id) else { return nil }
+    /// What to type before the words, a space or nothing; nil where they must not be typed or no text field shows.
+    private func lead(in app: NSRunningApplication?) -> String? {
+        guard let app, let front = app.bundleIdentifier, !never.contains(front) else { return nil }
         // The system's answer also covers a panel over the front app, like Spotlight; some apps answer only for themselves.
-        guard let field = focus(of: system) ?? focus(of: AXUIElementCreateApplication(app.processIdentifier)) else { return nil }
+        let field = focus(of: system) ?? focus(of: AXUIElementCreateApplication(app.processIdentifier))
         var owner: pid_t = 0
-        AXUIElementGetPid(field, &owner)
-        if let id = NSRunningApplication(processIdentifier: owner)?.bundleIdentifier, never.contains(id) { return nil }
-        return isEditable(field) ? field : nil
+        if let field { AXUIElementGetPid(field, &owner) }
+        let id = NSRunningApplication(processIdentifier: owner)?.bundleIdentifier ?? front
+        if never.contains(id) { return nil }
+        // No space in a terminal or a password field: after `Password:` it would be part of the password.
+        if always.contains(id) { return "" }
+        guard let field, isEditable(field) else { return nil }
+        return isSecret(field) ? "" : spaceBefore(field)
+    }
+
+    private func isSecret(_ field: AXUIElement) -> Bool {
+        IsSecureEventInputEnabled() || attribute(field, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole
     }
 
     private func focus(of element: AXUIElement) -> AXUIElement? {
@@ -207,7 +220,6 @@ final class Typist {
     }
 
     private func isEditable(_ field: AXUIElement) -> Bool {
-        if attribute(field, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole { return false }
         if attribute(field, "AXEditableAncestor") != nil { return true }   // rich text in a web page or an Electron app
         guard let role = attribute(field, kAXRoleAttribute) as? String,
               [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role) else { return false }
@@ -314,7 +326,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     init(_ settings: Settings) {
         self.settings = settings
-        typist = Typist(never: settings.never)
+        typist = Typist(never: settings.never, always: settings.always)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

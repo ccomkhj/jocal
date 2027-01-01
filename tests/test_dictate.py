@@ -67,18 +67,20 @@ class Start(DictateTest):
         self.assertEqual(self.dir.stat().st_mode & 0o777, 0o700)
 
     def test_it_gets_what_an_app_has_no_shell_to_give_it_and_the_config(self):
-        self.conf('DICTATE_KEY=right-option\nDICTATE_NEVER="com.a.one\n  com.b.two"')
+        self.conf('DICTATE_KEY=right-option\nDICTATE_NEVER="com.a.one\n  com.b.two"\nDICTATE_ALWAYS="com.c.three\n  com.d.four"')
         self.jocal("dictate", WHISPER_BIN="whisper-cli")
         env, args = self.started_with()
         self.assertEqual(env, {"PATH": self.env["PATH"], "JOCAL_CONFIG": str(self.config), "JOCAL_STATE": str(self.state),
                                "WHISPER_BIN": "whisper-cli"})
-        self.assertEqual(args, {"--key": "right-option", "--never": "com.a.one com.b.two", "--jocal": str(REPO / "jocal")})
+        self.assertEqual(args, {"--key": "right-option", "--never": "com.a.one com.b.two",
+                                "--always": "com.c.three com.d.four", "--jocal": str(REPO / "jocal")})
 
-    def test_by_default_it_holds_back_in_terminals_and_password_managers(self):
+    def test_by_default_it_types_in_terminals_and_holds_back_nowhere(self):
         self.jocal("dictate")
-        never = self.started_with()[1]["--never"].split(" ")
-        for app in ("com.apple.Terminal", "com.googlecode.iterm2", "com.1password.1password", "com.apple.Passwords"):
-            self.assertIn(app, never)
+        args = self.started_with()[1]
+        self.assertEqual(args["--never"], "")
+        for app in ("com.apple.Terminal", "com.googlecode.iterm2", "net.kovidgoyal.kitty"):
+            self.assertIn(app, args["--always"].split(" "))
 
     def test_a_second_run_restarts_it_with_the_new_config_and_builds_nothing(self):
         self.jocal("dictate")
