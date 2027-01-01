@@ -29,7 +29,8 @@ class LocalInstructions(JocalTest):
         self.local_md.write_text("Answer in French.\n")
         self.jocal("pi")
         pi = self.pi_run()
-        self.assertEqual(pi["files"]["APPEND_SYSTEM.md"], "Answer in French.\n")
+        self.assertEqual(pi["files"]["APPEND_SYSTEM.md"], "Answer in French.\n\nMode: offline. This session has no internet "
+                         "access; answer from the files and what you know, and say so when that is not enough.\n")
         # The flag beats a trusted repo's .pi/APPEND_SYSTEM.md, which would otherwise replace it.
         flag = pi["argv"].index("--append-system-prompt")
         self.assertEqual(pi["argv"][flag + 1], str(self.state / "pi" / "APPEND_SYSTEM.md"))

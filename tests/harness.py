@@ -62,7 +62,7 @@ class JocalTest(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        for path in ("omlx/pid", "llama-server/pid", "share/pid"):   # runtimes and the key gate jocal started
+        for path in ("omlx/pid", "llama-server/pid", "mlx-vlm/pid", "share/pid"):   # runtimes and the key gate jocal started
             path = self.state / path
             if path.exists():
                 try:

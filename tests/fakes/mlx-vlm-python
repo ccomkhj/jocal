@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Fake Python of an mlx-vlm install: `-c <code>` (jocal asking the version) prints FAKE_MLX_VLM_VERSION (default 0.8.6).
+`<script> args` (mlx_vlm_serve.py from `jocal up`) appends its argv and env to $FAKE_RECORD/mlx-vlm.calls, then serves
+oMLX's fake API on --port plus /health, whose answer FAKE_MLX_VLM_HEALTH picks: ok (model and adapter loaded, the
+default), loading (never ready), no-adapter (ready without the adapter) or fail (the adapter check failed).
+FAKE_MLX_VLM_DELAY delays readiness by that many seconds."""
+import json, os, sys, time
+from pathlib import Path
+
+if sys.argv[1:2] == ["-c"]:
+    sys.exit(print(os.environ.get("FAKE_MLX_VLM_VERSION", "0.8.6")))
+argv = sys.argv[1:]
+with open(Path(os.environ["FAKE_RECORD"]) / "mlx-vlm.calls", "a") as f:
+    f.write(json.dumps({"argv": argv, "env": {k: os.environ.get(k) for k in ["HF_HUB_OFFLINE"]}}) + "\n")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import omlx_server
+from http.server import HTTPServer
+
+mode, started = os.environ.get("FAKE_MLX_VLM_HEALTH", "ok"), time.time()
+delay = float(os.environ.get("FAKE_MLX_VLM_DELAY", "0"))
+adapter = argv[argv.index("--adapter-path") + 1]
+
+
+class Handler(omlx_server.Handler):
+    def do_GET(self):
+        if self.path != "/health":
+            return super().do_GET()
+        ready = time.time() - started >= delay and mode != "loading"
+        body = {"status": "healthy", "model_ready": ready and mode != "fail", "preload_failures": {},
+                "loaded_adapter": adapter if ready and mode == "ok" else None}
+        if mode == "fail" and ready:
+            body["preload_failures"] = {"text_generation": {"error": "jocal: adapter did not apply: 496 adapter tensors are not in the model"}}
+        self.reply(body)
+
+
+HTTPServer(("127.0.0.1", int(argv[argv.index("--port") + 1])), Handler).serve_forever()

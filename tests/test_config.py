@@ -10,8 +10,10 @@ class StarterConfig(JocalTest):
         r = self.jocal("pi", "--explain")
         self.assertEqual(r.returncode, 0, r.stderr)
         conf = self.config.read_text()
-        for line in ['MODELS="4b=Qwen3.5-4B-MLX-4bit 9b=Qwen3.5-9B-MLX-4bit"', "CTX=32768", "MAX_OUT=4096",
-                     "PORT=8000", "STOP_RUNTIME=last-exit", "PIN_PI=1.3.0", "LOCAL_INSTRUCTIONS_MAX_TOKENS=300"]:
+        for line in ['MODELS="4b=Qwen3.5-4B-MLX-4bit 9b=Qwen3.5-9B-MLX-4bit ajax9b=Ajax-9B-MLX-4bit"', "CTX=32768",
+                     "MAX_OUT=4096", "PORT=8000", "STOP_RUNTIME=last-exit", "PIN_PI=1.3.0", "LOCAL_INSTRUCTIONS_MAX_TOKENS=300",
+                     'CTX_MODELS="ajax9b=16384"', 'MAX_OUT_MODELS="ajax9b=2048"', 'MODEL_RUNTIMES="ajax9b=mlx-vlm"',
+                     'ADAPTERS="ajax9b=ajax-adapter"', 'CANDIDATE="ajax9b:9b"', "PIN_MLX_VLM=0.8.6"]:
             self.assertIn(line, conf)
         self.assertIn("local/Qwen3.5-4B-MLX-4bit", r.stdout)
         self.assertIn("http://127.0.0.1:8000/v1", r.stdout)
