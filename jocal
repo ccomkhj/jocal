@@ -8,6 +8,8 @@
 #                                                   --copy puts it on the clipboard and prints none of it
 #   jocal summarise [--<model key>] [--remote <name>] <file> "<question>"   answer from a document of any length
 #   jocal transcribe <audio file>                   the words spoken in it, as one line (whisper-cli, loaded for this only)
+#   jocal dictate [off]                             hold a key anywhere on this Mac, speak, and the words are typed at the
+#                                                   cursor (docs/dictation.md); run it again after a config change
 #   jocal up [--<model key>] | down [--force]       start the runtime and hold it up until `down` / stop it
 #   jocal share [--<model key>] | unshare           share the model on your tailnet, one key per person / stop
 #   jocal key add <person> | rotate <person> | list | revoke <person>   who may use this machine's share; add and
@@ -334,8 +336,9 @@ summarise() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
-# Speech: `jocal transcribe`. whisper-cli loads the speech model, prints the words and exits, so nothing stays in
-# memory; it is no part of the runtime and takes no lease.
+# Speech: `jocal transcribe` and `jocal dictate`. whisper-cli loads the speech model, prints the words and exits, so
+# nothing stays in memory; it is no part of the runtime and takes no lease. Dictation is a small menu-bar app (dictate/)
+# built on this Mac, which records while the key is held and runs `jocal transcribe`.
 # ---------------------------------------------------------------------------------------------------------------
 
 # The model file in SPEECH_DIR that PIN_SPEECH names.
@@ -389,6 +392,97 @@ transcribe_signal() {
   # shellcheck disable=SC2046  # one pid, or none
   kill $(jobs -p) 2>/dev/null || true
   wait; exit "$1"
+}
+
+DICTATE_ID=io.github.ccomkhj.jocal-dictate   # its bundle id, which macOS keeps its permissions under
+DICTATE_DIR=$STATE/dictate                   # the app, and a recording until it is transcribed
+DICTATE_APP=$DICTATE_DIR/jocal-dictate.app
+
+# `jocal dictate`: the app built if its sources changed, and started afresh, so it has the config as it is now.
+# `jocal dictate off`: quits it.
+dictate() {
+  { [ $# -eq 0 ] || [ "$*" = off ]; } || { echo "usage: jocal dictate [off]" >&2; exit 2; }
+  [ "$PLATFORM" = "Darwin arm64" ] || { echo "jocal: dictation needs macOS on Apple Silicon" >&2; exit 2; }
+  if [ $# -eq 1 ]; then quit_dictation; echo "jocal: dictation is off"; return; fi
+  case $DICTATE_KEY in
+    right-command|right-option|right-control) ;;
+    *) echo "jocal: DICTATE_KEY=$DICTATE_KEY in $CONFIG is not one jocal knows (right-command, right-option or right-control)" >&2; exit 2 ;;
+  esac
+  local ok=0 built='' never=()
+  speech_ready || ok=1
+  has_swiftc || { echo "jocal: swiftc is missing; install it with: $SWIFTC_HINT" >&2; ok=1; }
+  [ "$ok" -eq 0 ] || exit 1
+  (umask 077; mkdir -p "$DICTATE_DIR"); chmod 700 "$DICTATE_DIR"
+  [ "$(cat "$DICTATE_APP/Contents/Resources/sources" 2>/dev/null)" = "$(dictate_sources)" ] || { build_dictation; built=1; }
+  quit_dictation
+  [ -z "$built" ] || install_dictation
+  read -r -d '' -a never <<<"$DICTATE_NEVER" || true   # on one line, however the config wraps it
+  # An app started by `open` gets none of this shell's environment, and runs in /.
+  open -g --env PATH="$PATH" --env JOCAL_CONFIG="$(absolute "$CONFIG")" --env JOCAL_STATE="$(absolute "$STATE")" \
+    --env WHISPER_BIN="$WHISPER_BIN" "$DICTATE_APP" \
+    --args --key "$DICTATE_KEY" --never "${never[*]-}" --jocal "$here/jocal" || { echo "jocal: could not start $DICTATE_APP" >&2; exit 1; }
+  echo "jocal: dictation is on: hold $DICTATE_KEY, speak, let go (Esc cancels; jocal dictate off quits it)"
+}
+
+absolute() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+
+dictate_plist() {
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>$DICTATE_ID</string>
+  <key>CFBundleName</key><string>jocal-dictate</string>
+  <key>CFBundleExecutable</key><string>jocal-dictate</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Records while you hold the dictation key. The words are recognised on this Mac and the recording is deleted.</string>
+</dict></plist>
+PLIST
+}
+
+# What the app is made from, as one hash; the app carries the hash it was built at.
+dictate_sources() { { cat "$here"/dictate/*.swift; dictate_plist; } | shasum -a 256; }
+
+# Builds the app beside the installed one, which keeps running if this fails.
+build_dictation() {
+  local app=${DICTATE_APP:?}.new why
+  echo "jocal: building the dictation app" >&2
+  rm -rf "${app:?}"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  dictate_plist >"$app/Contents/Info.plist"
+  dictate_sources >"$app/Contents/Resources/sources"
+  why=$({ swiftc -O "$here"/dictate/*.swift -o "$app/Contents/MacOS/jocal-dictate" && codesign --force --sign - "$app"; } 2>&1) ||
+    { printf '%s\n' "$why" "jocal: the dictation app did not build (see above)" >&2; exit 1; }
+}
+
+# Swaps the new build in. To macOS it is another app than the one Accessibility was granted to, yet Settings keeps
+# showing the old grant as on; so that grant is withdrawn, and macOS asks again.
+install_dictation() {
+  local again=; [ ! -e "$DICTATE_APP" ] || again=' again: it was rebuilt'
+  tccutil reset Accessibility "$DICTATE_ID" >/dev/null 2>&1 || [ -z "$again" ] ||
+    again="$again. First remove the old jocal-dictate there, with the minus button"
+  rm -rf "${DICTATE_APP:?}"; mv "$DICTATE_APP.new" "$DICTATE_APP"
+  echo "jocal: allow jocal-dictate in System Settings > Privacy & Security > Accessibility$again" >&2
+}
+
+# The pid of the running app, or nothing. Found by its path, with symlinks resolved or not: a pid file could be stale.
+dictation_pid() {
+  local real; real=$(cd "$DICTATE_APP/Contents/MacOS" 2>/dev/null && pwd -P) || return 0
+  ps -axo pid=,command= | APP="$DICTATE_APP/Contents/MacOS/jocal-dictate" REAL="$real/jocal-dictate" awk '
+    { pid = $1; sub(/^ *[0-9]+ /, "") }
+    (index($0, ENVIRON["APP"]) == 1 || index($0, ENVIRON["REAL"]) == 1) && !found++ { print pid }'
+}
+
+quit_dictation() {
+  local pid i
+  pid=$(dictation_pid)
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    for ((i = 0; i < 50; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "${DICTATE_DIR:?}"/*.wav   # the app deletes its own, unless it was killed
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1151,6 +1245,7 @@ print("loaded:", ", ".join(loaded) or "none")' || echo "loaded: unknown (no /v1/
     half-up) echo "warning: the share at $(share_url) is published, but $SHARE_DOWN; jocal share brings it back" ;;
     up) echo "sharing: $(share_url) (keys: $(cut -f1 "$SHARE_DIR/keys" | tr '\n' ' ' | sed 's/ $//'); log: $SHARE_DIR/access.log)" ;;
   esac
+  [ "$PLATFORM" != "Darwin arm64" ] || echo "dictation: $([ -n "$(dictation_pid)" ] && echo on || echo off)"
   remotes_status "$lead"
   model_budget
   binary_pins
@@ -1335,6 +1430,7 @@ case $CMD in
   ask) ask "$@" ;;
   summarise) summarise "$@" ;;
   transcribe) transcribe "$@" ;;
+  dictate) dictate "$@" ;;
   up) parse_local_args "$@"; [ ${#ARGS[@]} -eq 0 ] || { echo "jocal: up takes only a model key, like --9b" >&2; exit 2; }
       up --hold ;;
   down) down "$@" ;;

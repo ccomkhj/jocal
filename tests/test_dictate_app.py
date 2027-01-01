@@ -1,4 +1,4 @@
-"""The dictation app's own code, with the real Swift compiler: its state machine and text rules."""
+"""The dictation app's own code, with the real Swift compiler: its state machine and text rules, and that it compiles."""
 
 import subprocess
 import tempfile
@@ -29,3 +29,7 @@ class App(unittest.TestCase):
             program = Path(tmp) / "machine_test"
             self.run_ok(SWIFTC, MACHINE, REPO / "tests" / "machine_test.swift", "-o", program)
             self.assertIn("ok:", self.run_ok(program).stdout)
+
+    def test_the_app_compiles_without_a_warning(self):
+        r = self.run_ok(SWIFTC, "-typecheck", MACHINE, REPO / "dictate" / "main.swift")
+        self.assertEqual(r.stderr, "")
