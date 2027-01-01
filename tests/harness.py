@@ -6,8 +6,10 @@ That PATH puts /usr/bin and /bin before anything else, so `#!/usr/bin/env bash` 
 bash 3.2 and the suite also checks that jocal runs on it.
 """
 
+import base64
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -21,6 +23,24 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 JOCAL = REPO / "jocal"
 FAKES = Path(__file__).resolve().parent / "fakes"
+
+
+# An invite, as the share's owner hands it out: a fixed prefix, then the URL and key as base64url JSON, no padding.
+INVITE = re.compile(r"jocal-invite-[A-Za-z0-9_-]+")
+
+
+def make_invite(url, key):
+    body = base64.urlsafe_b64encode(json.dumps({"url": url, "key": key}).encode()).decode().rstrip("=")
+    return f"jocal-invite-{body}"
+
+
+def read_invite(text):
+    """The URL and key in the one invite in `text`."""
+    found = INVITE.findall(text)
+    assert len(found) == 1, f"expected one invite in: {text!r}"
+    body = found[0][len("jocal-invite-"):]
+    data = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    return data["url"], data["key"]
 
 
 def free_port():

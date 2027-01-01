@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Fake macOS caffeinate: appends {"argv", "pid"} to $FAKE_RECORD/caffeinate.calls, then, like the real one with
+-w <pid>, holds its (pretend) sleep assertion until that process exits."""
+import json, os, sys, time
+from pathlib import Path
+
+argv = sys.argv[1:]
+with open(Path(os.environ["FAKE_RECORD"]) / "caffeinate.calls", "a") as f:
+    f.write(json.dumps({"argv": argv, "pid": os.getpid()}) + "\n")
+if "-w" in argv:
+    pid = int(argv[argv.index("-w") + 1])
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            pass
+        time.sleep(0.05)

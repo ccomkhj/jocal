@@ -296,15 +296,11 @@ class Limits(AjaxTest):
 
 
 class Commands(AjaxTest):
-    def test_ask_is_pi_in_print_mode_and_continue_resumes(self):
-        self.jocal("ask", "--web", "what is new in MLX?")
-        argv = self.pi_run()["argv"]
-        self.assertEqual(argv[-2:], ["-p", "what is new in MLX?"])
-        self.assertIn("web_fetch", argv[argv.index("--tools") + 1])
-        self.jocal("continue", "--9b")
-        argv = self.pi_run()["argv"]
-        self.assertEqual(argv[-1], "--continue")
-        self.assertIn("local/Qwen3.5-9B-MLX-4bit", argv)
+    def test_ask_and_continue_reach_ajax_on_its_own_runtime(self):
+        self.install_ajax()
+        r = self.jocal("ask", "--ajax9b", "what is a monad?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no Claude Code session to continue", self.jocal("continue", "--ajax9b").stderr)
 
     def test_status_and_doctor_know_ajax(self):
         out = self.jocal("status").stdout

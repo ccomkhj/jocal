@@ -7,7 +7,7 @@
   bench/bench.py perf     [--models ...] [--ctx 8192,16384,32768] cold start, time to first token, tok/s, memory, swap
   bench/bench.py all      [--models ...]                        research, coding and perf
 
-Each run goes through `jocal ask --<key>`, so Pi, the tools, the read cap and the window are the ones a user gets.
+Each run goes through `jocal pi --<key> -p`, so Pi, the tools, the read cap and the window are the ones a user gets.
 The bench writes a temporary copy of your jocal config (JOCAL_CONFIG) with its overrides appended, and leaves your own
 config alone. Results go to bench/results/<date>-<host>-<what>.{json,md} (JOCAL_BENCH_RESULTS: elsewhere). Runs on the Mac that will run the models: it
 starts and stops the runtime, so run it with no other jocal session open.
@@ -129,11 +129,11 @@ def sandbox(cwd):
 
 
 def ask(key, question, cwd, conf=None, env=None):
-    """`jocal ask` in the sandbox. A run over ASK_TIMEOUT is stopped and counts as failed (return code 124)."""
+    """`jocal pi -p` in the sandbox. A run over ASK_TIMEOUT is stopped and counts as failed (return code 124)."""
     e = os.environ | ({"JOCAL_CONFIG": conf} if conf else {}) | (env or {})
     jocal("up", f"--{key}", conf=conf)   # outside the sandbox
     start = time.time()
-    p = subprocess.Popen([*sandbox(cwd), str(JOCAL), "ask", f"--{key}", question], env=e, cwd=cwd, stdin=subprocess.DEVNULL,
+    p = subprocess.Popen([*sandbox(cwd), str(JOCAL), "pi", f"--{key}", "-p", question], env=e, cwd=cwd, stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
         out, err = p.communicate(timeout=ASK_TIMEOUT)

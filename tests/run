@@ -1,3 +1,19 @@
 #!/usr/bin/env bash
-# The hermetic jocal suite: fake pi, omlx and claude, a throwaway HOME, no network, no model. Extra args go to unittest.
-exec python3 -m unittest discover -s "$(dirname "$0")" "$@"
+# The hermetic jocal suite: fake pi, omlx and claude, a throwaway HOME, no network, no model.
+#   tests/run [-q]                  every test file, four at a time; prints the output of the ones that fail
+#   tests/run <unittest args>       one process, e.g. tests/run -p test_ask.py
+set -euo pipefail
+tests=$(cd "$(dirname "$0")" && pwd)
+if [ $# -gt 0 ] && [ "$*" != -q ]; then exec python3 -m unittest discover -s "$tests" "$@"; fi
+
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+status=0
+# Each test has its own home, state and port, so files can run side by side. $1 is the logs dir, $2 the test file.
+# shellcheck disable=SC2016
+(cd "$tests" && printf '%s\n' test_*.py | xargs -P 4 -I{} sh -c '
+  python3 -m unittest -q "${2%.py}" >"$1/$2.log" 2>&1 && exit 0
+  echo "FAILED: $2"; cat "$1/$2.log"; exit 1' sh "$logs" {}) || status=1
+awk '/^Ran [0-9]+ test/ {n += $2; files++} END {printf "Ran %d tests in %d files\n", n, files}' "$logs"/*.log
+if [ "$status" -eq 0 ]; then echo OK; else echo "FAILED (see above)"; fi
+exit "$status"
