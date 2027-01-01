@@ -11,7 +11,7 @@ if sys.argv[1:] == ["--version"]:
 agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR", "/nonexistent"))
 files = {p.name: p.read_text() for p in sorted(agent_dir.glob("*")) if p.is_file()}
 stdin = sys.stdin.read() if os.environ.get("FAKE_PI_STDIN") == "1" else None
-record = {"argv": sys.argv[1:], "env": dict(os.environ), "pid": os.getpid(), "stdin": stdin, "files": files}
+record = {"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ), "pid": os.getpid(), "stdin": stdin, "files": files}
 (Path(os.environ["FAKE_RECORD"]) / "pi.json").write_text(json.dumps(record))
 wait = os.environ.get("FAKE_PI_WAIT")
 while wait and not Path(wait).exists():

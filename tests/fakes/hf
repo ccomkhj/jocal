@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fake Hugging Face CLI: `hf download <repo> --revision <commit> --local-dir <dir>` records its argv and env to
-$FAKE_RECORD/hf.json and writes a config.json and a .cache dir into <dir>. FAKE_HF_EXIT makes it fail instead."""
+$FAKE_RECORD/hf.json and writes a config.json and a .cache dir into <dir>. FAKE_HF_EXIT makes it fail instead.
+FAKE_HF_FILES, a JSON object of {path in <dir>: text}, writes those files too."""
 import json, os, sys
 from pathlib import Path
 
@@ -11,3 +12,6 @@ if os.environ.get("FAKE_HF_EXIT"):
 out = Path(argv[argv.index("--local-dir") + 1])
 (out / ".cache").mkdir(parents=True, exist_ok=True)
 (out / "config.json").write_text("{}")
+for name, text in json.loads(os.environ.get("FAKE_HF_FILES", "{}")).items():
+    (out / name).parent.mkdir(parents=True, exist_ok=True)
+    (out / name).write_text(text)

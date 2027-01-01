@@ -52,7 +52,7 @@ class Runtime(StatusTest):
 
 class Budgets(StatusTest):
     def conf(self, extra=""):
-        self.write_conf(f"MODELS_DIR={self.models} DISK_CAP_GB=10 MAX_MODELS=2\n{extra}")
+        self.write_conf(f'MODELS_DIR={self.models} DISK_CAP_GB=10 MAX_MODELS=2 CANDIDATE=""\n{extra}')
 
     def test_disk_use_and_model_count_within_budget_are_shown_without_a_warning(self):
         self.conf()
@@ -91,6 +91,16 @@ class Budgets(StatusTest):
             self.model(m)
         r = self.jocal("status")
         self.assertIn("warning: 4 models installed, over MAX_MODELS=2 + 1 candidate", self.warnings(r))
+
+    def test_models_mlx_vlm_serves_count_against_the_same_budgets(self):
+        self.conf(f"MLX_VLM_MODELS_DIR={self.tmp}/vlm")
+        self.model("Qwen3.5-4B-MLX-4bit", 3)
+        self.model("Qwen3.5-9B-MLX-4bit", 5.5)
+        (self.tmp / "vlm" / "Ajax-9B-MLX-4bit").mkdir(parents=True)
+        (self.tmp / "vlm" / "Ajax-9B-MLX-4bit" / "model.safetensors").write_bytes(b"\0" * 1000)
+        r = self.jocal("status")
+        self.assertIn("models: 3 installed (MAX_MODELS=2)", r.stdout)
+        self.assertIn("warning: 3 models installed, over MAX_MODELS=2", self.warnings(r))
 
     def test_the_disk_cap_stays_hard_during_a_trial(self):
         self.conf('MODELS="4b=a-1 9b=b-2 5b=c-3" CANDIDATE=5b:4b')

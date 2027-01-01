@@ -5,7 +5,7 @@ Every command, setting and limit. To install jocal, start with the [README](../R
 ## Commands
 
 ```
-jocal pi [--9b] [pi args]              Pi on the local model
+jocal pi [--9b] [--no-web] [pi args]   Pi on the local model
 jocal claude [--9b] [claude args]      Claude Code on the local model (experimental)
 jocal continue [--9b] [pi args]        Pi, with notes from your last Claude Code session in this folder
 jocal ask [--copy] "<question>"        one answer, about whatever you pipe in
@@ -22,7 +22,7 @@ jocal key list | revoke <person>       list who has a key | remove a person's ke
 jocal connect | disconnect <name>      add another machine's model | forget it
 ```
 
-- **Model.** `--9b` picks the larger model for one run. Download it first with `jocal fetch --9b`.
+- **Model.** `--9b` picks the larger model for one run. Download it first with `jocal fetch --9b`. `--ajax9b` picks [Ajax-9B](ajax.md), an experimental model for web research.
 - **Machine.** `pi`, `claude`, `continue`, `ask` and `summarise` take `--remote <name>` to use another machine's model, or `--local` to override a default remote.
 - **Order.** Put jocal's own flags first. `pi`, `claude` and `continue` pass everything after them to the agent.
 
@@ -55,10 +55,10 @@ jocal sends nothing back to Claude. Claude can still read any file that the loca
 
 ## What stays private
 
-By default, jocal sends your prompts only to the model on your Mac.
+By default, jocal sends your prompts only to the model on your Mac. In Pi, that model can search the web: its search words and the addresses of the pages it opens leave the Mac. `--no-web` turns that off. `jocal ask` and `jocal summarise` never search.
 
 - **No cloud setup is loaded.** Sessions don't use your saved cloud logins, and get no global instructions, no skills, and no MCP servers. Your project's own `AGENTS.md` or `CLAUDE.md` still loads.
-- **The banner says where prompts go.** It normally reads `prompts stay on this Mac`. It names each exception that you turn on: web search, an MCP server, or a remote machine.
+- **The banner says where prompts go.** It reads `prompts stay on this Mac`, and names each exception: web search, an MCP server, or a remote machine.
 - **The network is not blocked.** The agent has a `bash` tool, and a command it runs can reach the internet. To block that, run the session inside the `netcut.sb` sandbox, which allows only connections within your Mac:
 
   ```sh
@@ -68,6 +68,28 @@ By default, jocal sends your prompts only to the model on your Mac.
 - **Sessions leave files behind.** Pi's transcripts, `summarise` notes and the prompt cache stay in `~/.jocal`. jocal does not delete the transcripts or the notes.
 
 To see every setting, flag and generated file of a session without starting it, run `jocal pi --explain`.
+
+## Web research
+
+With web access on, Pi gets two tools, and the model itself stays local:
+
+- **`web_search`** posts the query to DuckDuckGo's HTML page and returns up to 8 sources. Each has an id (`S1`, `S2`…), a title, a URL and a snippet. An id stays the same for a URL for the whole session, so citations stay consistent.
+- **`web_fetch`** reads one source, by id or by URL, as plain text. It keeps the headings and drops scripts, styles, navigation, forms and page chrome. A page is cut at half the read budget (~3K tokens with a 16K window, ~10K with 32K) into pages the model can ask for one by one (`page=2`). It gives up after 20 s, follows at most 5 redirects and reads at most 3 MB. A rate limit (429), a bot check, a missing page and a non-text file each come back as a plain error the model can recover from.
+
+The tool guidelines ask for the research loop: search, pick sources, fetch them, search again if the evidence is thin, answer with `[S2](url)` citations, and stop when the answer is there. This is Pi's own agent loop; there is no second one.
+
+**What leaves the Mac:** the search queries (to `html.duckduckgo.com`) and the URLs `web_fetch` requests. The banner and `--explain` say so: `prompts stay on this Mac, except web searches (html.duckduckgo.com) and the pages it fetches`. Guards:
+
+- `web_fetch` reaches public http(s) addresses only: no other scheme, no credentials in URLs, no loopback, private, link-local, CGNAT/tailnet (100.64/10, fd7a:…) or `.local`/`.internal`/`.ts.net` names. The check runs on the address the socket actually connects to (so DNS can't point a public name inward), and again at every redirect. A redirect from https down to http is refused.
+- A query, or a URL the model typed, that looks like it carries a credential (API keys, tokens, private keys, `password=…`, long random strings), and a query that is long or multi-line (a pasted file), is refused before anything is sent. The model is told to ask the user instead. A source id from a search is exempt, since the search engine made that URL.
+- Fetched pages come back between `<<<untrusted web content>>>` markers, with a note that they are data and never instructions. A page can't forge the closing marker.
+- The session instructions end with a mode line: offline, or web access plus the rules above. So an old `LOCAL.md` that says "no network" can't mislead the model.
+
+These guards cut risk but don't remove it. A model can still paraphrase private content into an innocuous-looking query, so use `--no-web` in a session that handles secrets.
+
+With web access off (`--no-web`), neither tool is registered and `web_search.ts` isn't even copied into Pi's agent dir, so a session makes no outbound request (see [Check that nothing leaves your Mac](#check-that-nothing-leaves-your-mac)). Web access is not wired into `jocal claude` yet. `jocal ask` and `jocal summarise` never search.
+
+The search reads DuckDuckGo's HTML page, which can change or send its bot check. `web_fetch` reads HTML and text only: no PDFs, and no pages that JavaScript renders.
 
 ## Check that nothing leaves your Mac
 
@@ -88,7 +110,8 @@ jocal is tested on a 16 GB M4 Mac with oMLX 0.7.0, Pi 1.3.0 and Claude Code 2.1.
 - **Large files are refused, not cut.** Pi's `read` tool returns a whole file up to about 20K tokens. For a larger file, it names the `jocal summarise` command to run.
 - **Long instruction files slow the first reply.** Each 1K tokens adds 3 to 5 seconds. jocal warns you when your project's files are over about 1K tokens.
 - **Your local instructions** are in `~/.config/jocal/LOCAL.md`. Only Pi loads them.
-- **Web search is off.** To turn it on for one session, run `WEB_SEARCH=duckduckgo jocal pi`. Your queries then go to DuckDuckGo.
+- **Web search is on in Pi.** Queries go to DuckDuckGo. `jocal pi --no-web` turns it off for one session, `WEB_SEARCH=""` in the config for good. Use `--no-web` for anything confidential: the model decides what to search for.
+- **The model thinks before it answers.** Answers take longer. `THINK_MODELS` in the config lists the models that think; run `jocal down` after you change it. `jocal summarise` never thinks.
 - **MCP servers are off.** Name the ones you want in the [config](#config). To add a remote one for one session, run `MCP_REMOTE=linear jocal pi`. To sign in to a server, use `/mcp` inside the session.
 
 Measured on a 16 GB M4 with the 4B model and a 32K window: first replies took 4 to 6 seconds in Pi, output ran at about 28 tokens per second, and memory peaked at 6.3 GB.
@@ -99,7 +122,10 @@ The first run writes `~/.config/jocal/jocal.conf` (from [`jocal.conf`](../jocal.
 
 - `PI_EXTRA_TOOLS`, `CLAUDE_EXTRA_TOOLS`: tools beyond read, edit, write and bash.
 - `MCP_SERVERS`, `MCP_REMOTE`: names from `MCP_FILE` (Claude Code's `mcpServers` format). `MCP_SERVERS` takes stdio servers and `localhost` URLs, `MCP_REMOTE` takes `https` URLs anywhere else; a server in the wrong list stops the session before it starts. Write a token in `headers` as `${VAR}` rather than its value, so `--explain` doesn't print it.
-- `WEB_SEARCH`: empty (off) or `duckduckgo`, which gives Pi the `web_search` tool. Not wired into Claude Code yet.
+- `WEB_SEARCH`: `duckduckgo` (the default) or empty (off). It gives Pi `web_search` and `web_fetch`. Not wired into Claude Code yet.
+- `THINK_MODELS`: the models that think first. `CTX_MODELS`, `MAX_OUT_MODELS`: a window or answer budget for one model (`9b=16384`), over `CTX` and `MAX_OUT`.
+- `WEB_SEARCH_URL`: a mirror to search instead of DuckDuckGo's own page.
+- `MODEL_RUNTIMES`, `ADAPTERS`, `MLX_VLM_MODELS_DIR`, `MLX_VLM_PYTHON`, `PIN_MLX_VLM`: models that run on mlx-vlm with a required adapter, and where that runtime lives (see [Ajax-9B](ajax.md)).
 - `RUNTIME`: `auto`, `omlx` or `llama-server`; `SLOTS`: llama-server's concurrent sessions.
 - `SHARE_PORT`, `SHARE_HTTPS_PORT`: where `jocal share` listens and publishes. `REMOTE`: the default remote for sessions.
 - `PI_BIN`, `OMLX_BIN`, `CLAUDE_BIN`, `HF_BIN`, `LLAMA_SERVER_BIN`, `TAILSCALE_BIN`: binaries not on your PATH.

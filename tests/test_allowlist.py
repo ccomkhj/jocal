@@ -142,7 +142,7 @@ class McpAllowlist(JocalTest):
         self.write_conf(f'MCP_FILE={self.mcp_file} MCP_REMOTE="slack" WEB_SEARCH=duckduckgo')
         r = self.jocal("pi")
         self.assertIn(" · prompts stay on this Mac, except MCP slack (mcp.slack.com), "
-                      "web searches (html.duckduckgo.com) \x1b[0m", self.banner(r))
+                      "web searches (html.duckduckgo.com) and the pages it fetches \x1b[0m", self.banner(r))
 
     def test_explain_says_where_each_server_may_send(self):
         self.allow("files ocr", remote="slack")

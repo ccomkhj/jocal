@@ -7,7 +7,7 @@ This section is for a coding agent that uses jocal or changes this repo.
 - When the user says that a file is private, do not read it. Run `jocal ask --copy "<question>" < <file>`, tell the user that the answer is on their clipboard, and do not read the clipboard.
 - Without `--copy`, the answer is printed to stdout, so it enters your context.
 - `jocal ask` and `jocal summarise` need no terminal. They exit with 0 for an answer, 1 for a failed call, and 2 for wrong arguments or unusable input. The reason is on stderr.
-- `jocal pi`, `jocal claude` and `jocal continue` open a full-screen chat. For one reply without a terminal, run `jocal pi -p "<prompt>" < /dev/null`. Pi waits forever if stdin stays open.
+- `jocal pi`, `jocal claude` and `jocal continue` open a full-screen chat. For one reply without a terminal, run `jocal pi -p "<prompt>" < /dev/null`. Pi waits forever if stdin stays open. Pi can search the web; add `--no-web` after `pi` when the work is private.
 - `jocal ask` refuses input over about 20K tokens. Use `jocal summarise <file> "<question>"` for longer files. It prints its answer and has no `--copy`.
 - To diagnose a problem, run `jocal doctor` and `jocal status`. Neither one starts the model.
 - Ask the user before you run `jocal down --force`, `jocal share` or `jocal key`. They end other sessions or change who can use the model.
@@ -31,7 +31,9 @@ When the user asks for another model or setting, edit `~/.config/jocal/jocal.con
 | `jocal.conf`, `LOCAL.md` | Starter config and local instructions, copied to `~/.config/jocal` on the first run |
 | `ask.py`, `summarise.py`, `runtime.py` | `jocal ask`, `jocal summarise`, and the model request they share |
 | `handoff.py` | The notes that `jocal continue` gives to Pi |
-| `read.ts`, `web_search.ts` | Pi's `read` and `web_search` tools |
+| `read.ts`, `web_search.ts` | Pi's `read`, and its `web_search` and `web_fetch` |
+| `mlx_vlm_serve.py` | Runs mlx-vlm for [Ajax-9B](ajax.md), and checks that its adapter loaded |
+| `bench/` | The model benchmark; it needs real models ([results](ajax.md#benchmarks)) |
 | `share.py` | The key check in front of a shared model |
 | `netcut.sb` | The sandbox profile that blocks the network |
 | `tests/` | The test suite, with fake versions of every external program |

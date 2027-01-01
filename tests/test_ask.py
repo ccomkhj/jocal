@@ -96,6 +96,24 @@ class Ask(JocalTest):
         self.assert_usage("--cpoy")
         self.assert_usage("who?", "what?")
 
+    def test_web_flags_are_refused_as_ask_never_searches(self):
+        for flag in ("--web", "--no-web"):
+            r = self.jocal("ask", flag, "who?")
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("never searches the web", r.stderr)
+        self.assertEqual(self.messages(), [])
+
+    def test_ask_leaves_thinking_to_the_config_and_summarise_turns_it_off(self):
+        self.jocal("ask", "hi")
+        doc = self.project / "doc.txt"
+        doc.write_text("text")
+        self.jocal("summarise", str(doc), "q")
+        ask, *summarise = self.messages()
+        self.assertNotIn("thinking", ask)
+        self.assertTrue(summarise)
+        for request in summarise:
+            self.assertEqual(request["thinking"], {"type": "disabled"})
+
     def test_it_holds_a_lease_and_stops_the_runtime_it_started(self):
         r = self.jocal("ask", "hi", FAKE_LEASES_AT=str(self.state / "leases"))
         self.assertEqual(r.returncode, 0, r.stderr)
