@@ -99,7 +99,7 @@ def main():
     args = ap.parse_args()
 
     try:
-        runtime.message(args.url, args.model, "hi", 1)   # without SYSTEM: oMLX reuses no prompt this short, so it only takes time
+        runtime.message(args.url, args.model, "hi", 1, think=False)   # without SYSTEM: oMLX reuses no prompt this short, so it only takes time
     except (runtime.Refused, runtime.Unreachable):
         pass   # the request itself may still go through, and says why if it doesn't
     data = sys.stdin.buffer.read()
@@ -111,7 +111,7 @@ def main():
         prompt = f"<selection>\n{selection}\n</selection>\n\n{prompt}"
     try:
         text, cut = runtime.message(args.url, args.model, prompt, args.max_out,
-                                    system=SYSTEM_SELECTION if selection else SYSTEM)
+                                    system=SYSTEM_SELECTION if selection else SYSTEM, think=False)
     except runtime.Refused as e:
         fail(f"the runtime refused the request ({e.code})", 1)
     except runtime.Unreachable as e:

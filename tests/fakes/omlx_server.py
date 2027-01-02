@@ -59,8 +59,9 @@ class Handler(BaseHTTPRequestHandler):
         if os.environ.get("FAKE_MESSAGES_FAIL_AT") == str(n):
             self.send_error(500, "fake failure")
             return
+        text = "" if os.environ.get("FAKE_MESSAGES_EMPTY") else f"fake reply {n}"
         self.reply({"id": f"msg_{n}", "type": "message", "role": "assistant", "model": body["model"],
-                    "content": [{"type": "text", "text": f"fake reply {n}"}], "stop_reason": os.environ.get("FAKE_MESSAGES_STOP", "end_turn")})
+                    "content": [{"type": "text", "text": text}], "stop_reason": os.environ.get("FAKE_MESSAGES_STOP", "end_turn")})
         if os.environ.get("FAKE_MESSAGES_DIE_AFTER") == str(n):
             os._exit(0)
 

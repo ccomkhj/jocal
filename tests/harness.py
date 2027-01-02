@@ -82,7 +82,7 @@ class JocalTest(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        for path in ("omlx/pid", "llama-server/pid", "share/pid"):   # runtimes and the key gate jocal started
+        for path in ("omlx/pid", "llama-server/pid", "mlx-vlm/pid", "share/pid"):   # runtimes and the key gate jocal started
             path = self.state / path
             if path.exists():
                 try:
@@ -92,9 +92,9 @@ class JocalTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def write_conf(self, extra=""):
-        """A config with this test's PORT; `extra` lines are appended, so they win."""
+        """A config with this test's PORT, web access and thinking off; `extra` lines are appended, so they win."""
         self.config.parent.mkdir(parents=True, exist_ok=True)
-        self.config.write_text(f"PORT={self.port}\n{extra}\n")
+        self.config.write_text(f"PORT={self.port} WEB_SEARCH= THINK_MODELS=\n{extra}\n")
 
     def start_runtime(self, loaded=()):
         """An oMLX that is already running on PORT, started outside jocal, with the `loaded` model ids in memory."""

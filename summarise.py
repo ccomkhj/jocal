@@ -62,11 +62,15 @@ def chunks(text, limit=CHUNK_TOKENS * CHARS_PER_TOKEN):
 
 def ask(args, prompt, max_tokens):
     try:
-        return runtime.message(args.url, args.model, prompt, max_tokens)[0]
+        text, cut = runtime.message(args.url, args.model, prompt, max_tokens, think=False)
     except runtime.Refused as e:
         sys.exit(f"jocal: the runtime refused a request ({e.code}): {e.body[:500]}")
     except runtime.Unreachable as e:
         sys.exit(f"jocal: can't reach the runtime at {args.url} ({e}); notes so far are in {args.notes}")
+    if not text:   # never a silent hole in the notes
+        sys.exit(f"jocal: the model gave no answer within {max_tokens} tokens ({'cut off' if cut else 'it stopped'}); "
+                 f"notes so far are in {args.notes}")
+    return text
 
 
 def main():

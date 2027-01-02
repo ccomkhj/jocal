@@ -139,6 +139,11 @@ class Write(JocalTest):
         self.assertNotIn("jk_secret", (self.record / "auth.jsonl").read_text())
         self.assertEqual(self.jocal("write", "--remote", "studio", input=asked("hi")).returncode, 2)
 
+    def test_it_never_thinks_first_whatever_the_config_says(self):
+        self.write_conf('THINK_MODELS="4b"')
+        self.jocal("write", input=asked("hi"))
+        self.assertEqual([m["thinking"]["type"] for m in self.messages()], ["disabled"] * 2)
+
     def test_the_runtime_keeps_no_prompt_on_disk(self):
         self.jocal("write", input=asked("hi", SECRET))
         [serve] = self.omlx_calls()
