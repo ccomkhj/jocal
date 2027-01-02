@@ -59,7 +59,7 @@ final class PillWindow {
             show(text)
             let hide = DispatchWorkItem { [panel] in panel.orderOut(nil) }
             hiding = hide
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: hide)
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds(toRead: text), execute: hide)
         case .card(let text):
             panel.orderOut(nil)
             card.show(text)

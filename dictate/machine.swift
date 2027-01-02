@@ -1,6 +1,8 @@
 // What `jocal dictate` decides, with no macOS in it: the state machine behind the key, and the rules for the text.
 // main.swift turns key events into `Event`s and carries out the `Effect`s. tests/machine_test.swift covers this file.
 
+import Foundation
+
 /// One hold of the key, from key down to its words, to the end of its card, or to nothing.
 typealias Run = Int
 
@@ -58,6 +60,7 @@ enum Effect: Equatable {
     case stopRecording(Run)
     case transcribe(Run)
     case startWriter(Run)    // the model is loaded while the user still speaks
+    case revise(Run, String) // the card this run replaces: a request is about its text, not about what is selected
     case noteTarget(Run)     // the app in front and the text selected in it, which the request is about
     case write(Run, String)
     case discard(Run)        // end the run's recording, transcriber or writer, delete its audio and forget its target
@@ -84,6 +87,14 @@ struct Machine {
         switch state {
         case .listening, .transcribing, .writing, .offering, .armed(_, _, over: .some): return true
         case .idle, .armed(_, _, over: nil): return false
+        }
+    }
+
+    /// Whether the key is down, as far as the machine knows.
+    var isHeld: Bool {
+        switch state {
+        case .armed, .listening: return true
+        case .idle, .transcribing, .writing, .offering: return false
         }
     }
 
@@ -136,7 +147,7 @@ struct Machine {
     private mutating func advance(_ run: Run, _ progress: Progress) -> [Effect] {
         switch (state, progress) {
         case (.armed(_, let mode, let offer), .held):
-            let replaced = offer.map { finish($0.run, .hidden) } ?? []
+            let replaced = offer.map { finish($0.run, .hidden) + [.revise(run, $0.text)] } ?? []
             state = .listening(run, mode)
             return replaced + [.startRecording(run), .schedule(run, .limitReached, after: Self.limit)]
                 + (mode == .request ? [.startWriter(run)] : [])
@@ -181,15 +192,45 @@ struct Machine {
     }
 }
 
-/// Whether 16 kHz samples hold no speech: no tenth of a second in them is louder than -50 dBFS. whisper makes words up
-/// from silence ("you"), so a recording like that never reaches it.
+/// Whether 16 kHz samples hold no speech. whisper makes words up from silence ("you"), so a recording like that never
+/// reaches it. Above -50 dBFS it is speech; a quiet voice is told from a room's even noise by rising 10 dB above it for
+/// 0.3 seconds.
 func isSilence(_ samples: [Int16]) -> Bool {
-    let window = 1600, threshold = 104.0   // 32768 * 10^(-50/20)
-    return !stride(from: 0, to: samples.count - window + 1, by: window).contains { start in
-        let power = samples[start ..< start + window].reduce(0.0) { $0 + Double($1) * Double($1) } / Double(window)
-        return power > threshold * threshold
+    let window = 1600
+    func power(_ decibels: Double) -> Double { 32768 * 32768 * pow(10, decibels / 10) }
+    let powers = stride(from: 0, to: samples.count - window + 1, by: window).map { start in
+        samples[start ..< start + window].reduce(0.0) { $0 + Double($1) * Double($1) } / Double(window)
+    }.sorted()
+    guard let loudest = powers.last else { return true }
+    if loudest > power(-50) { return false }
+    let noise = powers[powers.count / 10]
+    return powers.filter { $0 > power(-62) && $0 > 10 * noise }.count < 3
+}
+
+/// The keys as they are polled, for when macOS hides key events: a password field in focus turns that on for every app.
+/// What the event tap saw as well may come twice, which the machine ignores.
+struct KeyWatch {
+    private var trigger = false, partner = false, other = false, escape = false
+
+    /// What changed since the last poll. With events in order (`hidden` false) only a missed release counts: one of a key
+    /// that an earlier poll saw down, so a Mac where polling shows nothing loses nothing.
+    mutating func poll(hidden: Bool, trigger: Bool, partner: Bool, other: Bool, escape: Bool) -> [Event] {
+        var events: [Event] = []
+        if hidden {
+            if trigger && !self.trigger { events.append(.triggerDown) }
+            if partner && !self.partner || partner && trigger && !self.trigger { events.append(.partnerDown) }
+            if other && !self.other { events.append(.otherKey) }
+            if escape && !self.escape { events.append(.escape) }
+        }
+        if !partner && self.partner { events.append(.partnerUp) }
+        if !trigger && self.trigger { events.append(.triggerUp) }
+        (self.trigger, self.partner, self.other, self.escape) = (trigger, partner, other, escape)
+        return events
     }
 }
+
+/// How long a message stays up: long enough to read it.
+func seconds(toRead message: String) -> Double { min(1.5 + Double(max(0, message.count - 30)) * 0.05, 6) }
 
 /// `text` in pieces of at most 20 UTF-16 units, all that one key event carries. An emoji or an accented letter stays
 /// whole unless it is longer than that by itself.

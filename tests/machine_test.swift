@@ -1,5 +1,7 @@
 // The checks of dictate/machine.swift, compiled with it and run by tests/test_dictate_app.py. Exits 1 if any fails.
 
+import Foundation
+
 var failures = 0
 
 func check<T: Equatable>(_ name: String, _ got: T, _ want: T) {
@@ -125,9 +127,9 @@ let requestTransitions: [(String, [Event], Event, [Effect], State)] = [
     ("a tap's timer under the card", overOffer + [.triggerUp], .progress(2, .held), [], .offering(offer)),
     ("escape closes the card though the key is down", overOffer, .escape, gone, .idle),
     ("a hold replaces the card", overOffer, .progress(2, .held),
-     gone + [.startRecording(2), .schedule(2, .limitReached, after: 120)], .listening(2)),
+     gone + [.revise(2, reply), .startRecording(2), .schedule(2, .limitReached, after: 120)], .listening(2)),
     ("a hold of both replaces it too", overOffer + [.partnerDown], .progress(2, .held),
-     gone + [.startRecording(2), .schedule(2, .limitReached, after: 120), .startWriter(2)], .listening(2, .request)),
+     gone + [.revise(2, reply), .startRecording(2), .schedule(2, .limitReached, after: 120), .startWriter(2)], .listening(2, .request)),
 ]
 
 @main struct Checks {
@@ -154,10 +156,40 @@ let requestTransitions: [(String, [Event], Event, [Effect], State)] = [
         var oneWord = quiet
         for i in 16000 ..< 19200 { oneWord[i] = i % 2 == 0 ? 600 : -600 }
         check("silence", isSilence(quiet), true)
+        func tone(_ level: Int16, _ tenths: Range<Int>, in samples: [Int16]) -> [Int16] {
+            samples.indices.map { tenths.contains($0 / 1600) ? ($0 % 2 == 0 ? level : -level) : samples[$0] }
+        }
+        let stillRoom = tone(8, 0 ..< 20, in: quiet)   // -72 dBFS
+        check("a still room", isSilence(stillRoom), true)
+        check("a quiet voice in it", isSilence(tone(60, 5 ..< 12, in: stillRoom)), false)   // -55 dBFS
+        check("a click in it", isSilence(tone(60, 5 ..< 7, in: stillRoom)), true)
+        check("a whisper too faint to tell", isSilence(tone(20, 5 ..< 12, in: stillRoom)), true)
         check("a word in silence", isSilence(oneWord), false)
         check("the loudest sample there is", isSilence([Int16](repeating: .min, count: 1600)), false)
         check("too short for a word", isSilence([Int16](repeating: 9000, count: 1000)), true)
         check("no samples", isSilence([]), true)
+
+        // Polls of the keys, and the events each must give.
+        typealias Keys = (hidden: Bool, trigger: Bool, partner: Bool, other: Bool, escape: Bool)
+        let none: Keys = (true, false, false, false, false), held: Keys = (true, true, false, false, false)
+        let both: Keys = (true, true, true, false, false)
+        for (name, polls, events) in [
+            ("hold and release", [none, held, held, none], [[], [.triggerDown], [], [.triggerUp]]),
+            ("both at once", [both, none], [[.triggerDown, .partnerDown], [.partnerUp, .triggerUp]]),
+            ("the partner later", [held, both, held], [[.triggerDown], [.partnerDown], [.partnerUp]]),
+            ("the partner first", [(true, false, true, false, false), both], [[.partnerDown], [.triggerDown, .partnerDown]]),
+            ("a shortcut", [held, (true, true, false, true, false)], [[.triggerDown], [.otherKey]]),
+            ("escape once", [(true, false, false, false, true), (true, false, false, false, true)], [[.escape], []]),
+            ("seen keys give nothing new", [(false, true, true, true, true)], [[]]),
+            ("a missed release", [(false, true, false, false, false), (false, false, false, false, false)], [[], [.triggerUp]]),
+            ("polling that sees nothing", [(false, false, false, false, false)], [[]]),
+        ] as [(String, [Keys], [[Event]])] {
+            var watch = KeyWatch()
+            check("polled: \(name)", polls.map { watch.poll(hidden: $0.hidden, trigger: $0.trigger, partner: $0.partner, other: $0.other, escape: $0.escape) }, events)
+        }
+        check("a short message", seconds(toRead: "Heard nothing"), 1.5)
+        check("a long one stays longer", seconds(toRead: String(repeating: "x", count: 80)), 4)
+        check("but not forever", seconds(toRead: String(repeating: "x", count: 900)), 6)
 
         let family = "👨‍👩‍👧‍👦"   // one character, 11 UTF-16 units
         let long = "e" + String(repeating: "\u{1F3FD}\u{0301}", count: 15)
@@ -185,7 +217,7 @@ let requestTransitions: [(String, [Event], Event, [Effect], State)] = [
             check("into a terminal: \(text.debugDescription)", delivery(of: text, inTerminal: true), terminal)
         }
 
-        if failures > 0 { fatalError("\(failures) failed") }
+        if failures > 0 { print("\(failures) failed"); exit(1) }
         print("ok: \(transitions.count + requestTransitions.count) transitions")
     }
 }

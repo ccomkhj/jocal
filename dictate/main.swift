@@ -179,6 +179,7 @@ final class Typist {
     private let queue = DispatchQueue(label: "jocal.dictate.typist", qos: .userInitiated)
     private let system = AXUIElementCreateSystemWide()
     private var target: Target?
+    private var draft: (run: Run, text: String)?   // what the card said that this run replaced
 
     init(never: Set<String>, always: Set<String>) {
         self.never = never
@@ -205,15 +206,22 @@ final class Typist {
     // MARK: requests
 
     func note(_ run: Run, in app: NSRunningApplication?) {
-        queue.async { [self] in target = app.map { Target(run: run, app: $0.processIdentifier, selection: selection(in: $0)) } }
+        queue.async { [self] in
+            target = app.map { Target(run: run, app: $0.processIdentifier, selection: draft?.run == run ? draft?.text : selection(in: $0)) }
+        }
     }
+
+    func revise(_ run: Run, _ text: String) { queue.async { [self] in draft = (run, text) } }
 
     func withSelection(of run: Run, _ use: @escaping (String?) -> Void) {
         queue.async { [self] in use(target?.run == run ? target?.selection : nil) }
     }
 
     func forget(_ run: Run) {
-        queue.async { [self] in if target?.run == run { target = nil } }
+        queue.async { [self] in
+            if target?.run == run { target = nil }
+            if draft?.run == run { draft = nil }
+        }
     }
 
     /// Like `insert`, for what the model wrote: only into the app the request was made in, and over what is selected.
@@ -295,8 +303,16 @@ final class Typist {
     /// The selected text in `app`, also where it can't be edited, like a message to reply to. Never a password.
     private func selection(in app: NSRunningApplication) -> String? {
         guard let field = focus(in: app)?.field, !isSecret(field),
-              let text = attribute(field, kAXSelectedTextAttribute) as? String, !text.isEmpty else { return nil }
+              let text = attribute(field, kAXSelectedTextAttribute) as? String ?? webSelection(in: field), !text.isEmpty else { return nil }
         return text
+    }
+
+    /// The text selected on a web page outside its fields, like a mail that is read: browsers tell it only this way.
+    private func webSelection(in page: AXUIElement) -> String? {
+        var text: CFTypeRef?
+        guard let range = attribute(page, "AXSelectedTextMarkerRange"),
+              AXUIElementCopyParameterizedAttributeValue(page, "AXStringForTextMarkerRange" as CFString, range, &text) == .success else { return nil }
+        return text as? String
     }
 
     private func isSecret(_ field: AXUIElement) -> Bool {
@@ -354,6 +370,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var tap: CFMachPort?
     private var swallowed: Int?   // the key whose press the app in front didn't see, so that its repeats don't get there either
+    private var keys = KeyWatch()
     private var awake: NSObjectProtocol?
     private var termination: DispatchSourceSignal?
 
@@ -383,6 +400,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.followAccessibility() }
         RunLoop.main.add(timer, forMode: .common)
         followAccessibility()
+        let polling = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.pollKeys() }
+        polling.tolerance = 0.05
+        RunLoop.main.add(polling, forMode: .common)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -414,6 +434,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .stopRecording(let run): speech.stop(run)
         case .transcribe(let run): speech.transcribe(run)
         case .startWriter(let run): writer.start(run)
+        case .revise(let run, let text): typist.revise(run, text)
         case .noteTarget(let run): typist.note(run, in: NSWorkspace.shared.frontmostApplication)
         case .write(let run, let request): typist.withSelection(of: run) { [writer] in writer.write(run, request, about: $0) }
         case .discard(let run):
@@ -450,6 +471,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tap = nil
             send(.escape)
         }
+    }
+
+    /// The keys as they are, for what the tap isn't shown. Only looked at while it matters, and never kept.
+    private func pollKeys() {
+        let hidden = IsSecureEventInputEnabled()
+        guard tap != nil, hidden || machine.isHeld else { return keys = KeyWatch() }
+        func isDown(_ code: Int) -> Bool { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(code)) }
+        let key = settings.key, aside = [key.code, key.partner.code, kVK_Escape, kVK_CapsLock, kVK_Function]
+        keys.poll(hidden: hidden, trigger: isDown(key.code), partner: isDown(key.partner.code),
+                  other: hidden && (0 ..< 128).contains { !aside.contains($0) && isDown($0) },
+                  escape: isDown(kVK_Escape)).forEach(send)
     }
 
     /// Handles one key event and says whether the app in front must not see it. The whole system's typing waits for
