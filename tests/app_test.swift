@@ -116,6 +116,7 @@ func checkClipboard() {
     let late = board.lend("one\ntwo")
     board.copy("copied meanwhile")
     late()
+    check("marked as not to be kept", board.types?.contains(NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")), true)
     check("what was copied meanwhile stays", board.string(forType: .string), "copied meanwhile")
 
     board.clearContents()

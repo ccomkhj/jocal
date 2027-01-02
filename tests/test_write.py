@@ -3,11 +3,12 @@ request is there, runs on this machine only, and nothing of the request or the r
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import unittest
 
-from harness import JOCAL, JocalTest
+from harness import JOCAL, JocalTest, free_port
 
 SECRET = "Zoë Müller owes 1234.50"
 
@@ -19,7 +20,12 @@ def asked(request, selection=None):
 class Write(JocalTest):
     def setUp(self):
         super().setUp()
+        self.shared_port, self.port = self.port, free_port()   # its runtime is its own, and so is where that lives
+        self.state = self.state / "write"
         self.write_conf()
+
+    def write_conf(self, extra=""):
+        super().write_conf(f"PORT={self.shared_port}\nWRITE_PORT={self.port}\n{extra}")
 
     def started(self, **env):
         """A `jocal write` whose stdin is still open, as while the user speaks."""
@@ -132,6 +138,43 @@ class Write(JocalTest):
         self.assertIn("9B", self.messages()[-1]["model"])
         self.assertNotIn("jk_secret", (self.record / "auth.jsonl").read_text())
         self.assertEqual(self.jocal("write", "--remote", "studio", input=asked("hi")).returncode, 2)
+
+    def test_the_runtime_keeps_no_prompt_on_disk(self):
+        self.jocal("write", input=asked("hi", SECRET))
+        [serve] = self.omlx_calls()
+        self.assertIn("--no-cache", serve["argv"])
+        self.assertNotIn("--paged-ssd-cache-dir", serve["argv"])
+
+    def test_a_session_keeps_its_own_runtime(self):
+        session = self.start_session_elsewhere()
+        r = self.jocal("write", input=asked("hi"))
+        self.assertEqual(json.loads(r.stdout), {"text": "fake reply 2"}, r.stderr)
+        self.assertEqual(len(self.omlx_calls()), 2)
+        self.assert_gone()
+        self.assertIsNone(session.poll())
+
+    def start_session_elsewhere(self):
+        mine, self.state = self.state, self.state.parent
+        try:
+            return self.start_session()
+        finally:
+            self.state = mine
+
+    def test_another_program_on_its_port_gets_nothing(self):
+        self.start_runtime()
+        r = self.jocal("write", input=asked("hi", SECRET))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("WRITE_PORT", r.stderr)
+        self.assertEqual(self.messages(), [])
+
+    @unittest.skipUnless(shutil.which("sandbox-exec"), "needs macOS's sandbox-exec")
+    def test_it_cannot_reach_the_network(self):
+        probe = self.tmp / "omlx"
+        probe.write_text('#!/bin/sh\n/usr/bin/nc -z -w 2 1.1.1.1 443; echo $? >"$FAKE_RECORD/nc"\n'
+                         '/usr/bin/nc -v -z -w 2 1.1.1.1 443 2>>"$FAKE_RECORD/nc"\nexit 1\n')
+        probe.chmod(0o755)
+        self.jocal("write", input=asked("hi"), OMLX_BIN=str(probe))
+        self.assertIn("Operation not permitted", (self.record / "nc").read_text())
 
     def test_an_argument_it_does_not_know_starts_nothing(self):
         for args in (["hi"], ["--explain"], ["--4b", "-x"]):

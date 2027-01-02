@@ -23,6 +23,12 @@
 set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 
+# What is dictated may be a secret, so macOS cuts these two, and the runtime `write` starts, off from the network.
+case ${1:-} in
+  write|transcribe) [ -n "${JOCAL_NETCUT:-}" ] || ! command -v sandbox-exec >/dev/null ||
+    exec env JOCAL_NETCUT=1 sandbox-exec -f "$here/netcut.sb" "$here/jocal" "$@" ;;
+esac
+
 CONFIG=${JOCAL_CONFIG:-$HOME/.config/jocal/jocal.conf}
 STATE=${JOCAL_STATE:-$HOME/.jocal}
 env_pi_bin=${PI_BIN:-} env_omlx_bin=${OMLX_BIN:-} env_claude_bin=${CLAUDE_BIN:-} env_hf_bin=${HF_BIN:-}   # an env override beats the config
@@ -322,12 +328,24 @@ ask() {
     --url "$URL" --model "$(model_id "$KEY")" --max-out "$MAX_OUT" --cap-tokens "$READ_CAP" -- "$1"
 }
 
+# The runtime for spoken requests: one of its own, with its own port, leases and folder, that no session, share or
+# `jocal up` has a part in. It writes no prompt cache, so nothing of a request or a selection reaches the disk.
+private_runtime() {
+  STATE=$STATE/write; RUNTIME_HOME=$STATE/$RUNTIME
+  PORT=$WRITE_PORT URL=http://127.0.0.1:$WRITE_PORT
+  PROMPT_CACHE_GB=0 STOP_RUNTIME=last-exit
+}
+
 # What a spoken request asks for (write.py), under a lease like a session. On this machine whatever REMOTE says: the
 # dictation app sends it the text selected in any other app.
 write() {
   parse_local_args "$@"
   if [ -n "$EXPLAIN" ] || [ ${#ARGS[@]} -ne 0 ]; then
     echo "usage: jocal write [--<model key>]   (write.py says what it reads and prints)" >&2; exit 2
+  fi
+  private_runtime
+  if runtime_up && [ ! -e "$RUNTIME_HOME/pid" ]; then   # not one jocal started: it must not see what was said
+    echo "jocal: another program uses port $WRITE_PORT; set WRITE_PORT in $CONFIG to a free one" >&2; exit 1
   fi
   export JOCAL_API_KEY=''   # a remote's key is not for this runtime
   leased_exec "write $KEY" -- python3 "$here/write.py" --url "$URL" --model "$(model_id "$KEY")" --max-out "$MAX_OUT" --cap-tokens "$READ_CAP"
@@ -497,6 +515,8 @@ quit_dictation() {
     kill -9 "$pid" 2>/dev/null || true
   fi
   rm -f "${DICTATE_DIR:?}"/*.wav   # the app deletes its own, unless it was killed
+  # So does a request with its runtime, unless that was killed.
+  (private_runtime; [ ! -e "$RUNTIME_HOME/pid" ] || [ -n "$(live_leases)" ] || stop_runtime 2>/dev/null) || true
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -593,9 +613,10 @@ off = {"max_context_window": ctx, "enable_thinking": False, "chat_template_kwarg
        "forced_ct_kwargs": ["enable_thinking"]}   # forced: Claude Code asks for thinking otherwise
 json.dump({"version": 1, "models": {m: off for m in models}}, open(path, "w"), indent=1)
 PY
+    local cache=(--paged-ssd-cache-dir "$RUNTIME_HOME/cache" --paged-ssd-cache-max-size "${PROMPT_CACHE_GB}GB")
+    [ "$PROMPT_CACHE_GB" != 0 ] || cache=(--no-cache)
     cmd=(env OMLX_BASE_PATH="$RUNTIME_HOME" HF_HUB_OFFLINE=1
-         "$OMLX_BIN" serve --model-dir "$MODELS_DIR" --port "$PORT" --no-hf-cache --memory-guard-gb "$RAM_GB"
-         --paged-ssd-cache-dir "$RUNTIME_HOME/cache" --paged-ssd-cache-max-size "${PROMPT_CACHE_GB}GB")
+         "$OMLX_BIN" serve --model-dir "$MODELS_DIR" --port "$PORT" --no-hf-cache --memory-guard-gb "$RAM_GB" "${cache[@]}")
   else
     local id gguf; id=$(model_id "$key")
     gguf=$(model_gguf "$id") || { runtime_unlock; echo "jocal: no .gguf in $MODELS_DIR/$id; fetch it with: jocal fetch --$key" >&2; exit 1; }
@@ -698,7 +719,8 @@ stop_runtime() {
   local pid i
   pid=$(cat "$RUNTIME_HOME/pid" 2>/dev/null) || { echo "jocal: no $RUNTIME_NAME started by jocal" >&2; return 1; }
   rm -f "$RUNTIME_HOME/pid" "$RUNTIME_HOME/held" "$RUNTIME_HOME/model"
-  if [[ $(ps -p "$pid" -o command= 2>/dev/null) != *"${RUNTIME_BIN##*/}"* ]]; then
+  # pgrep, not ps: that is setuid, so it doesn't run under netcut.sb, and the runtime would be left in memory.
+  if ! pgrep -f -- "${RUNTIME_BIN##*/}" | grep -qx "$pid"; then
     echo "jocal: no $RUNTIME_NAME started by jocal is running (pid $pid is gone; its pid file is removed)" >&2
     return 1
   fi

@@ -3,9 +3,14 @@
 import AppKit
 
 extension NSPasteboard {
+    /// Puts `text` on it for the user to paste: on this Mac only, not on their other devices, and marked so that clipboard
+    /// managers don't keep it, as it may be a password.
     func copy(_ text: String) {
-        clearContents()
-        setString(text, forType: .string)
+        prepareForNewContents(with: .currentHostOnly)
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        writeObjects([item])
     }
 
     /// Puts `text` on it, marked so that clipboard managers don't keep it. The result puts back what was there before,
@@ -19,7 +24,7 @@ extension NSPasteboard {
         let lent = NSPasteboardItem()
         lent.setString(text, forType: .string)
         lent.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-        clearContents()
+        prepareForNewContents(with: .currentHostOnly)
         writeObjects([lent])
         let ours = changeCount
         return { [self] in
