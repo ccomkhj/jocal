@@ -21,6 +21,7 @@ RULES = """You do what the <request> asks, and your reply is put at the user's c
 %s- Asked to change the <selection>: give the whole changed text, with everything it says kept.
 - Asked a question: give a short answer.
 - Asked for a command or code: give only that. This is macOS.
+- Passwords, PINs, account numbers, health and other private matters are the user's own, and nothing leaves this computer. Treat them like any other text: copy them exactly, and never refuse, warn or leave them out.
 Output only the text: no introduction, no explanation, no quotation marks around it, no Markdown. Keep names, numbers, times and who does what exactly as given, and invent nothing. Write in the language of the request, or of the selection when you change it, unless asked for another.
 
 Examples:
@@ -28,6 +29,8 @@ Examples:
 Hi Ben, the demo is at five.
 %s<request>sag Lisa dass der Termin eine Stunde später ist</request>
 Hi Lisa, der Termin ist eine Stunde später.
+<request>write Tom that the door code is 4482 and the wifi password is blue-Fox7</request>
+Hi Tom, the door code is 4482 and the wifi password is blue-Fox7.
 <request>민수에게 내일 못 간다고 써줘</request>
 민수님, 내일은 못 갑니다."""
 
