@@ -96,6 +96,23 @@ class Start(DictateTest):
         self.assertEqual(self.calls("tccutil.calls"), [])
         self.assertNotIn("Accessibility", r.stderr)
 
+    def test_it_starts_at_login_only_when_asked(self):
+        plist = self.home / "Library" / "LaunchAgents" / "io.github.ccomkhj.jocal-dictate.plist"
+        self.jocal("dictate")
+        self.assertFalse(plist.exists())
+        self.conf("DICTATE_AT_LOGIN=yes")
+        r = self.jocal("dictate")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        job = plistlib.loads(plist.read_bytes())
+        self.assertEqual(job["ProgramArguments"], [str(REPO / "jocal"), "dictate"])
+        self.assertTrue(job["RunAtLoad"])
+        self.assertEqual(job["EnvironmentVariables"], {"PATH": self.env["PATH"], "JOCAL_CONFIG": str(self.config), "JOCAL_STATE": str(self.state)})
+        self.conf()
+        self.jocal("dictate")
+        self.assertFalse(plist.exists())
+        self.conf("DICTATE_AT_LOGIN=maybe")
+        self.assertEqual(self.jocal("dictate").returncode, 2)
+
     def test_a_recording_a_crash_left_behind_is_deleted(self):
         self.jocal("dictate")
         (self.dir / "1.wav").write_text("sound")

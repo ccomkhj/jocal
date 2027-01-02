@@ -160,6 +160,16 @@ class Write(JocalTest):
         finally:
             self.state = mine
 
+    def test_a_request_while_the_last_one_still_stops_its_runtime(self):
+        first = self.started(FAKE_OMLX_TERM_DELAY="1.5")
+        first.stdin.write(asked("hi"))
+        first.stdin.close()
+        first.stdout.readline()
+        self.wait_for(lambda: self.omlx_pid() is None, "the stop to begin")
+        r = self.jocal("write", input=asked("hi again"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(json.loads(r.stdout)["text"])
+
     def test_another_program_on_its_port_gets_nothing(self):
         self.start_runtime()
         r = self.jocal("write", input=asked("hi", SECRET))

@@ -333,7 +333,7 @@ ask() {
 private_runtime() {
   STATE=$STATE/write; RUNTIME_HOME=$STATE/$RUNTIME
   PORT=$WRITE_PORT URL=http://127.0.0.1:$WRITE_PORT
-  PROMPT_CACHE_GB=0 STOP_RUNTIME=last-exit
+  PRIVATE=1 PROMPT_CACHE_GB=0 STOP_RUNTIME=last-exit
 }
 
 # What a spoken request asks for (write.py), under a lease like a session. On this machine whatever REMOTE says: the
@@ -344,9 +344,6 @@ write() {
     echo "usage: jocal write [--<model key>]   (write.py says what it reads and prints)" >&2; exit 2
   fi
   private_runtime
-  if runtime_up && [ ! -e "$RUNTIME_HOME/pid" ]; then   # not one jocal started: it must not see what was said
-    echo "jocal: another program uses port $WRITE_PORT; set WRITE_PORT in $CONFIG to a free one" >&2; exit 1
-  fi
   export JOCAL_API_KEY=''   # a remote's key is not for this runtime
   leased_exec "write $KEY" -- python3 "$here/write.py" --url "$URL" --model "$(model_id "$KEY")" --max-out "$MAX_OUT" --cap-tokens "$READ_CAP"
 }
@@ -428,6 +425,7 @@ transcribe_signal() {
 DICTATE_ID=io.github.ccomkhj.jocal-dictate   # its bundle id, which macOS keeps its permissions under
 DICTATE_DIR=$STATE/dictate                   # the app, and a recording until it is transcribed
 DICTATE_APP=$DICTATE_DIR/jocal-dictate.app
+DICTATE_LOGIN=$HOME/Library/LaunchAgents/$DICTATE_ID.plist
 
 # `jocal dictate`: the app built if its sources changed, and started afresh, so it has the config as it is now.
 # `jocal dictate off`: quits it.
@@ -439,6 +437,7 @@ dictate() {
     right-command|right-option|right-control) ;;
     *) echo "jocal: DICTATE_KEY=$DICTATE_KEY in $CONFIG is not one jocal knows (right-command, right-option or right-control)" >&2; exit 2 ;;
   esac
+  case $DICTATE_AT_LOGIN in yes|no) ;; *) echo "jocal: DICTATE_AT_LOGIN=$DICTATE_AT_LOGIN in $CONFIG is not yes or no" >&2; exit 2 ;; esac
   local ok=0 built='' never=() always=()
   speech_ready || ok=1
   has_swiftc || { echo "jocal: swiftc is missing; install it with: $SWIFTC_HINT" >&2; ok=1; }
@@ -453,7 +452,18 @@ dictate() {
   open -g --env PATH="$PATH" --env JOCAL_CONFIG="$(absolute "$CONFIG")" --env JOCAL_STATE="$(absolute "$STATE")" \
     --env WHISPER_BIN="$WHISPER_BIN" "$DICTATE_APP" \
     --args --key "$DICTATE_KEY" --never "${never[*]-}" --always "${always[*]-}" --jocal "$here/jocal" || { echo "jocal: could not start $DICTATE_APP" >&2; exit 1; }
+  if [ "$DICTATE_AT_LOGIN" = yes ]; then mkdir -p "$(dirname "$DICTATE_LOGIN")"; login_plist >"$DICTATE_LOGIN"; else rm -f "$DICTATE_LOGIN"; fi
   echo "jocal: dictation is on: hold $DICTATE_KEY, speak, let go (Esc cancels; jocal dictate off quits it)"
+}
+
+# Makes launchd run `jocal dictate` at login, which reads the config and rebuilds the app if it must.
+login_plist() {
+  python3 - "$DICTATE_ID" "$here/jocal" "$PATH" "$(absolute "$CONFIG")" "$(absolute "$STATE")" "$DICTATE_DIR/login.log" <<'PY'
+import plistlib, sys
+label, jocal, path, config, state, log = sys.argv[1:]
+plistlib.dump({"Label": label, "ProgramArguments": [jocal, "dictate"], "RunAtLoad": True, "StandardErrorPath": log,
+               "EnvironmentVariables": {"PATH": path, "JOCAL_CONFIG": config, "JOCAL_STATE": state}}, sys.stdout.buffer)
+PY
 }
 
 absolute() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
@@ -599,6 +609,10 @@ up() {
   mkdir -p "$RUNTIME_HOME/cache"
   runtime_lock
   if runtime_up; then
+    if [ -n "${PRIVATE:-}" ] && [ ! -e "$RUNTIME_HOME/pid" ]; then   # not one jocal started: it must not see what was said
+      runtime_unlock
+      echo "jocal: another program uses port $PORT; set WRITE_PORT in $CONFIG to a free one" >&2; exit 1
+    fi
     [ -z "$hold" ] || touch "$RUNTIME_HOME/held"
     runtime_unlock
     served_key_is "$key"
