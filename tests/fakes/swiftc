@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Fake swiftc: appends its argv to $FAKE_RECORD/swiftc.calls and writes an empty program to its `-o` path.
+FAKE_SWIFTC_EXIT makes it fail instead."""
+import json, os, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+with open(Path(os.environ["FAKE_RECORD"]) / "swiftc.calls", "a") as f:
+    f.write(json.dumps(argv) + "\n")
+if os.environ.get("FAKE_SWIFTC_EXIT"):
+    print("main.swift:1:1: error: broken", file=sys.stderr)
+    sys.exit(int(os.environ["FAKE_SWIFTC_EXIT"]))
+Path(argv[argv.index("-o") + 1]).write_text("")

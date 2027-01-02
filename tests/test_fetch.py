@@ -1,5 +1,7 @@
 """`jocal fetch`: download a model at its pinned commit into MODELS_DIR, recording the revision `jocal status` checks."""
 
+import json
+
 from harness import JocalTest
 
 
@@ -14,7 +16,6 @@ class Fetch(JocalTest):
         return self.read_record("hf.json")
 
     def read_record(self, name):
-        import json
         path = self.record / name
         return json.loads(path.read_text()) if path.exists() else None
 
@@ -61,3 +62,29 @@ class Fetch(JocalTest):
         self.assertEqual(r.returncode, 1)
         self.assertIn("huggingface_hub", r.stderr)
         self.assertIsNone(self.hf())
+
+
+class Speech(JocalTest):
+    def setUp(self):
+        super().setUp()
+        self.speech = self.tmp / "speech"
+        self.write_conf(f'MODELS_DIR={self.tmp}/models\nSPEECH_DIR={self.speech}\nPIN_SPEECH="org/whisper@c1:tiny.bin"')
+
+    def test_the_speech_model_is_fetched_at_its_pin_into_its_own_folder(self):
+        r = self.jocal("fetch", "speech")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = json.loads((self.record / "hf.json").read_text())["argv"]
+        self.assertEqual(argv, ["download", "org/whisper", "--include", "tiny.bin", "--revision", "c1",
+                                "--local-dir", str(self.speech)])
+        self.assertEqual((self.speech / "REVISION").read_text(), "org/whisper@c1:tiny.bin\n")
+        self.assertIn("models: 0 installed", self.jocal("status").stdout)
+
+    def test_a_pin_without_a_file_is_refused_and_nothing_is_downloaded(self):
+        self.write_conf('PIN_SPEECH="org/whisper@c1"')
+        r = self.jocal("fetch", "speech")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("PIN_SPEECH", r.stderr)
+        self.assertFalse((self.record / "hf.json").exists())
+
+    def test_speech_takes_no_further_arguments(self):
+        self.assertEqual(self.jocal("fetch", "speech", "--9b").returncode, 2)

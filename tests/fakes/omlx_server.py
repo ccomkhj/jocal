@@ -5,6 +5,7 @@ Each /v1/messages request body is appended to $FAKE_RECORD/messages.jsonl, and t
 set, each recorded body also gets "leases": the files in that directory when the request came in.
 FAKE_MESSAGES_FAIL_AT=<n> answers the n-th request with a 500; FAKE_MESSAGES_DIE_AFTER=<n> exits once it has
 answered the n-th, so the next one finds nothing listening.
+FAKE_MESSAGES_STOP=<reason> is the stop_reason of each reply; the default is end_turn.
 Each request's credential headers (Authorization, x-api-key) are appended to $FAKE_RECORD/auth.jsonl. A POST to
 /v1/chat/completions answers with three server-sent events and no Content-Length, as a streaming runtime does."""
 import json, os, sys
@@ -60,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         text = "" if os.environ.get("FAKE_MESSAGES_EMPTY") else f"fake reply {n}"
         self.reply({"id": f"msg_{n}", "type": "message", "role": "assistant", "model": body["model"],
-                    "content": [{"type": "text", "text": text}], "stop_reason": "end_turn"})
+                    "content": [{"type": "text", "text": text}], "stop_reason": os.environ.get("FAKE_MESSAGES_STOP", "end_turn")})
         if os.environ.get("FAKE_MESSAGES_DIE_AFTER") == str(n):
             os._exit(0)
 
