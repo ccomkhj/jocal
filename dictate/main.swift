@@ -1,5 +1,7 @@
-// The app behind `jocal dictate`: hold the key, speak, let go, and the words are typed at the cursor.
-// machine.swift decides; this file is the keyboard, the microphone, the transcriber, the text field and the screen.
+// The app behind `jocal dictate`: hold the key, speak, let go, and the words are typed at the cursor. Held with its
+// partner key, the words are a request to the local model, whose reply is shown first.
+// machine.swift decides; this file is the keyboard, the microphone, the transcriber and the text field. The model is in
+// writer.swift, the pill and the card in screen.swift.
 //   --key <right-command|right-option|right-control> --never "<bundle id> ..."
 //   --always "<bundle id> ..." --jocal <path>, with JOCAL_STATE set
 // It keeps nothing: the audio is deleted after each run, and no key and no word is ever logged.
@@ -28,6 +30,9 @@ enum TriggerKey: String {
         case .rightControl: return UInt64(NX_DEVICERCTLKEYMASK)
         }
     }
+
+    /// The key that makes it a request when both are held.
+    var partner: TriggerKey { self == .rightOption ? .rightCommand : .rightOption }
 
     var name: String {
         switch self {
@@ -105,13 +110,16 @@ final class Speech {
             guard (try? process.run()) != nil else { return report(run, .failed("Can't run \(settings.jocal.path)")) }
             transcriber = process
             // Both read at once, so neither pipe fills up and blocks it.
-            let output = Output(), done = DispatchGroup()
-            DispatchQueue.global().async(group: done) { output.words = words.fileHandleForReading.readDataToEndOfFile() }
-            DispatchQueue.global().async(group: done) { output.errors = errors.fileHandleForReading.readDataToEndOfFile() }
+            let text = Received(), why = Received(), done = DispatchGroup()
+            DispatchQueue.global().async(group: done) { text.data = words.fileHandleForReading.readDataToEndOfFile() }
+            DispatchQueue.global().async(group: done) { why.data = errors.fileHandleForReading.readDataToEndOfFile() }
             done.notify(queue: queue) { [self] in
                 process.waitUntilExit()
                 if transcriber === process { transcriber = nil }
-                report(run, process.terminationStatus == 0 ? .transcribed(output.text) : .failed(output.why))
+                try? FileManager.default.removeItem(at: file(run))   // now, as a request goes on for a while
+                report(run, process.terminationStatus == 0
+                    ? .transcribed(String(decoding: text.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+                    : .failed(reason(why.data)))
             }
         }
     }
@@ -152,23 +160,25 @@ final class Speech {
               (try? file.read(into: buffer)) != nil, let channel = buffer.int16ChannelData?[0] else { return nil }
         return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
     }
-
-    private final class Output {
-        var words = Data(), errors = Data()
-        var text: String { String(decoding: words, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
-        /// jocal's last line says what went wrong.
-        var why: String {
-            let line = String(decoding: errors, as: UTF8.self).split(separator: "\n").last.map(String.init) ?? "jocal transcribe failed"
-            return line.hasPrefix("jocal: ") ? String(line.dropFirst(7)) : line
-        }
-    }
 }
 
-/// Types into the text field in focus. Every accessibility call waits for the other app, so all of them are on `queue`.
+/// Types into the text field in focus, and reads what is selected there. Every accessibility call waits for the other
+/// app, and so can the clipboard, so all of them are on `queue`.
 final class Typist {
+    /// What a request is about, as it was when the key was let go.
+    private struct Target {
+        let run: Run, app: pid_t, selection: String?
+    }
+
+    /// Where typed text goes.
+    private enum Place: Equatable {
+        case terminal, password, field(AXUIElement)
+    }
+
     private let never: Set<String>, always: Set<String>
     private let queue = DispatchQueue(label: "jocal.dictate.typist", qos: .userInitiated)
     private let system = AXUIElementCreateSystemWide()
+    private var target: Target?
 
     init(never: Set<String>, always: Set<String>) {
         self.never = never
@@ -184,30 +194,109 @@ final class Typist {
         }
     }
 
-    /// Types `text` into the field in focus in `app`, or calls `refused` where it must not or can't tell.
-    func insert(_ text: String, into app: NSRunningApplication?, refused: @escaping () -> Void) {
+    /// Types `text` into the field in focus in `app`. Where it must not or can't tell, it copies it and calls `copied`.
+    func insert(_ text: String, into app: NSRunningApplication?, copied: @escaping () -> Void) {
         queue.async { [self] in
-            guard let lead = lead(in: app), let events = keyEvents(lead + text) else { return refused() }
-            for event in events {
-                event.post(tap: .cghidEventTap)
-                usleep(1000)   // a slow app drops events that all come at once
+            guard let place = place(in: app), let events = keyEvents(space(before: place) + text) else { return copy(text, copied) }
+            post(events)
+        }
+    }
+
+    // MARK: requests
+
+    func note(_ run: Run, in app: NSRunningApplication?) {
+        queue.async { [self] in target = app.map { Target(run: run, app: $0.processIdentifier, selection: selection(in: $0)) } }
+    }
+
+    func withSelection(of run: Run, _ use: @escaping (String?) -> Void) {
+        queue.async { [self] in use(target?.run == run ? target?.selection : nil) }
+    }
+
+    func forget(_ run: Run) {
+        queue.async { [self] in if target?.run == run { target = nil } }
+    }
+
+    /// Like `insert`, for what the model wrote: only into the app the request was made in, and over what is selected.
+    func insertReply(_ text: String, of run: Run, into app: NSRunningApplication?, copied: @escaping () -> Void) {
+        queue.async { [self] in
+            guard let app, target?.run == run, target?.app == app.processIdentifier, let place = place(in: app) else { return copy(text, copied) }
+            switch delivery(of: text, inTerminal: place == .terminal) {
+            case .type:
+                guard let events = keyEvents((replacesText(place) ? "" : space(before: place)) + text) else { return copy(text, copied) }
+                post(events)
+            case .paste: paste(text)
+            case .copy: copy(text, copied)
             }
         }
     }
 
-    /// What to type before the words, a space or nothing; nil where they must not be typed or no text field shows.
-    private func lead(in app: NSRunningApplication?) -> String? {
+    func copy(_ text: String, copied: @escaping () -> Void) {
+        queue.async { [self] in copy(text, copied) }
+    }
+
+    private func copy(_ text: String, _ copied: () -> Void) {
+        NSPasteboard.general.copy(text)
+        copied()
+    }
+
+    // MARK: typing
+
+    /// Key events that carry the text itself, whatever the keyboard layout, with no modifier a held key could add.
+    private func keyEvents(_ text: String) -> [CGEvent]? {
+        var events: [CGEvent] = []
+        for piece in keystrokes(text) {
+            let units = Array(piece.utf16)
+            for down in [true, false] {
+                guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else { return nil }
+                event.flags = []
+                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                events.append(event)
+            }
+        }
+        return events
+    }
+
+    private func paste(_ text: String) {
+        let events = [true, false].compactMap { CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: $0) }
+        events.forEach { $0.flags = .maskCommand }
+        let putBack = NSPasteboard.general.lend(text)
+        post(events)
+        queue.asyncAfter(deadline: .now() + 1, execute: putBack)   // the app reads the clipboard only once it gets to the key
+    }
+
+    private func post(_ events: [CGEvent]) {
+        for event in events {
+            event.post(tap: .cghidEventTap)
+            usleep(1000)   // a slow app drops events that all come at once
+        }
+    }
+
+    // MARK: the field
+
+    /// The element in focus in `app` and the bundle id of the app it is in; nil in an app of DICTATE_NEVER.
+    private func focus(in app: NSRunningApplication?) -> (field: AXUIElement?, owner: String)? {
         guard let app, let front = app.bundleIdentifier, !never.contains(front) else { return nil }
         // The system's answer also covers a panel over the front app, like Spotlight; some apps answer only for themselves.
         let field = focus(of: system) ?? focus(of: AXUIElementCreateApplication(app.processIdentifier))
         var owner: pid_t = 0
         if let field { AXUIElementGetPid(field, &owner) }
         let id = NSRunningApplication(processIdentifier: owner)?.bundleIdentifier ?? front
-        if never.contains(id) { return nil }
-        // No space in a terminal or a password field: after `Password:` it would be part of the password.
-        if always.contains(id) { return "" }
+        return never.contains(id) ? nil : (field, id)
+    }
+
+    /// nil where text must not be typed or no text field shows.
+    private func place(in app: NSRunningApplication?) -> Place? {
+        guard let (field, owner) = focus(in: app) else { return nil }
+        if always.contains(owner) { return .terminal }
         guard let field, isEditable(field) else { return nil }
-        return isSecret(field) ? "" : spaceBefore(field)
+        return isSecret(field) ? .password : .field(field)
+    }
+
+    /// The selected text in `app`, also where it can't be edited, like a message to reply to. Never a password.
+    private func selection(in app: NSRunningApplication) -> String? {
+        guard let field = focus(in: app)?.field, !isSecret(field),
+              let text = attribute(field, kAXSelectedTextAttribute) as? String, !text.isEmpty else { return nil }
+        return text
     }
 
     private func isSecret(_ field: AXUIElement) -> Bool {
@@ -227,11 +316,20 @@ final class Typist {
         return AXUIElementIsAttributeSettable(field, kAXValueAttribute as CFString, &writable) == .success && writable.boolValue
     }
 
-    /// A space when the cursor is right after a word, so two dictations in a row don't run together.
-    private func spaceBefore(_ field: AXUIElement) -> String {
-        guard let value = attribute(field, kAXSelectedTextRangeAttribute), CFGetTypeID(value) == AXValueGetTypeID() else { return "" }
+    private func selectedRange(_ field: AXUIElement) -> CFRange? {
+        guard let value = attribute(field, kAXSelectedTextRangeAttribute), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
-        guard AXValueGetValue(value as! AXValue, .cfRange, &range), range.location > 0 else { return "" }
+        return AXValueGetValue(value as! AXValue, .cfRange, &range) ? range : nil
+    }
+
+    private func replacesText(_ place: Place) -> Bool {
+        if case .field(let field) = place { return (selectedRange(field)?.length ?? 0) > 0 } else { return false }
+    }
+
+    /// A space when the cursor is right after a word, so two dictations in a row don't run together. None in a terminal
+    /// or a password field: after `Password:` it would be part of the password.
+    private func space(before place: Place) -> String {
+        guard case .field(let field) = place, var range = selectedRange(field), range.location > 0 else { return "" }
         range = CFRange(location: range.location - 1, length: 1)
         var previous: CFTypeRef?
         guard let before = AXValueCreate(.cfRange, &range),
@@ -244,83 +342,18 @@ final class Typist {
         var value: CFTypeRef?
         return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
     }
-
-    /// Key events that carry the text itself, whatever the keyboard layout, with no modifier a held key could add.
-    private func keyEvents(_ text: String) -> [CGEvent]? {
-        var events: [CGEvent] = []
-        for piece in keystrokes(text) {
-            let units = Array(piece.utf16)
-            for down in [true, false] {
-                guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else { return nil }
-                event.flags = []
-                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                events.append(event)
-            }
-        }
-        return events
-    }
-}
-
-/// The small label near the bottom of the screen. It takes no focus and no clicks.
-final class PillWindow {
-    private let label = NSTextField(labelWithString: "")
-    private let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-    private var hiding: DispatchWorkItem?
-
-    init() {
-        panel.level = .statusBar
-        panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        let background = NSView()
-        background.wantsLayer = true
-        background.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.8).cgColor
-        background.layer?.cornerRadius = 16
-        label.textColor = .white
-        label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.alignment = .center
-        label.lineBreakMode = .byTruncatingTail
-        background.addSubview(label)
-        panel.contentView = background
-    }
-
-    func show(_ pill: Pill) {
-        hiding?.cancel()
-        switch pill {
-        case .hidden: panel.orderOut(nil)
-        case .listening: show("Listening…")
-        case .transcribing: show("Transcribing…")
-        case .message(let text):
-            show(text)
-            let hide = DispatchWorkItem { [panel] in panel.orderOut(nil) }
-            hiding = hide
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: hide)
-        }
-    }
-
-    private func show(_ text: String) {
-        guard let screen = NSScreen.main?.visibleFrame else { return }   // the screen with the keyboard focus
-        label.stringValue = text
-        label.sizeToFit()
-        let size = label.frame.size, width = min(ceil(size.width), 560)
-        label.frame = NSRect(x: 16, y: (32 - size.height) / 2, width: width, height: size.height)
-        panel.setFrame(NSRect(x: screen.midX - width / 2 - 16, y: screen.minY + 24, width: width + 32, height: 32), display: true)
-        panel.orderFrontRegardless()
-    }
 }
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings: Settings
     private var machine = Machine()
     private let typist: Typist
-    private let pill = PillWindow()
-    private lazy var speech = Speech(settings) { [weak self] run, progress in
-        DispatchQueue.main.async { self?.send(.progress(run, progress)) }
-    }
+    private lazy var pill = PillWindow { [weak self] event in self?.send(event) }
+    private lazy var speech = Speech(settings, report: report)
+    private lazy var writer = Writer(settings.jocal, report: report)
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var tap: CFMachPort?
+    private var swallowed: Int?   // the key whose press the app in front didn't see, so that its repeats don't get there either
     private var awake: NSObjectProtocol?
     private var termination: DispatchSourceSignal?
 
@@ -335,6 +368,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         awake = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "dictation key")
         // `jocal dictate off` sends SIGTERM. A handler, not SIG_IGN: the transcriber would inherit that and survive Esc.
         signal(SIGTERM) { _ in }
+        signal(SIGPIPE) { _ in }   // writing to a writer that is gone fails, and must not end the app
         termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         termination?.setEventHandler { NSApp.terminate(nil) }
         termination?.resume()
@@ -351,9 +385,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         followAccessibility()
     }
 
-    func applicationWillTerminate(_ notification: Notification) { speech.close() }
+    func applicationWillTerminate(_ notification: Notification) {
+        speech.close()
+        writer.close()
+    }
 
     // MARK: the machine
+
+    private func report(_ run: Run, _ progress: Progress) {
+        DispatchQueue.main.async { self.send(.progress(run, progress)) }
+    }
+
+    private func copied() { DispatchQueue.main.async { self.send(.copied) } }
 
     private func send(_ event: Event) {
         let effects = machine.handle(event)
@@ -370,15 +413,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             typist.wake(NSWorkspace.shared.frontmostApplication)
         case .stopRecording(let run): speech.stop(run)
         case .transcribe(let run): speech.transcribe(run)
-        case .discard(let run): speech.discard(run)
-        case .insert(let text):
-            typist.insert(text, into: NSWorkspace.shared.frontmostApplication) {
-                DispatchQueue.main.async {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
-                    self.send(.copied)
-                }
-            }
+        case .startWriter(let run): writer.start(run)
+        case .noteTarget(let run): typist.note(run, in: NSWorkspace.shared.frontmostApplication)
+        case .write(let run, let request): typist.withSelection(of: run) { [writer] in writer.write(run, request, about: $0) }
+        case .discard(let run):
+            speech.discard(run)
+            writer.discard(run)
+            typist.forget(run)
+        case .insert(let text): typist.insert(text, into: NSWorkspace.shared.frontmostApplication, copied: copied)
+        case .insertReply(let run, let text):
+            typist.insertReply(text, of: run, into: NSWorkspace.shared.frontmostApplication, copied: copied)
+        case .copy(let text): typist.copy(text, copied: copied)
         case .show(let pill): self.pill.show(pill)
         }
     }
@@ -412,20 +457,33 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func swallows(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            // The key may have been let go unseen meanwhile.
-            if !CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(settings.key.code)) { send(.triggerUp) }
+            // The keys may have been let go unseen meanwhile.
+            for (key, up) in [(settings.key, Event.triggerUp), (settings.key.partner, .partnerUp)]
+            where !CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(key.code)) { send(up) }
             return false
         }
         if event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()) { return false }   // the typist's
         let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
         if type == .flagsChanged {
-            if code != settings.key.code { send(.otherKey) }
-            else { send(event.flags.rawValue & settings.key.flag != 0 ? .triggerDown : .triggerUp) }
+            let key = settings.key, partner = key.partner
+            func isDown(_ key: TriggerKey) -> Bool { event.flags.rawValue & key.flag != 0 }
+            switch code {
+            case key.code:
+                send(isDown(key) ? .triggerDown : .triggerUp)
+                if isDown(key) && isDown(partner) { send(.partnerDown) }   // it came first
+            case partner.code: send(isDown(partner) ? .partnerDown : .partnerUp)
+            default: send(.otherKey)
+            }
             return false
         }
-        guard code == kVK_Escape else { send(.otherKey); return false }
-        let swallow = machine.takesEscape
-        send(.escape)
+        // A Return held a moment too long on the card must not go on to send a chat message.
+        let repeated = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        if repeated && code == swallowed { return true }
+        let plain = event.flags.isDisjoint(with: [.maskCommand, .maskAlternate, .maskControl, .maskShift])
+        let accepts = code == kVK_Return && plain && !repeated && machine.takesReturn
+        let swallow = accepts || code == kVK_Escape && machine.takesEscape
+        swallowed = swallow ? code : nil
+        send(accepts ? .accept : code == kVK_Escape ? .escape : .otherKey)
         return swallow
     }
 
@@ -437,7 +495,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !microphone { menu.addItem(permission("Microphone", pane: "Privacy_Microphone")) }
         if !accessibility { menu.addItem(permission("Accessibility", pane: "Privacy_Accessibility")) }
         if microphone && accessibility {
-            menu.addItem(withTitle: "Hold \(settings.key.name) and speak", action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: "Hold \(settings.key.name) and speak; add \(settings.key.partner.name) to ask for text", action: nil, keyEquivalent: "")
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate), keyEquivalent: "q")
